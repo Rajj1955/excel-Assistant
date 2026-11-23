@@ -97,6 +97,12 @@ class EmptyQueryError(NLUError):
     code = "empty_query"
 
 
+class QueryTooComplexError(NLUError):
+    """A query exceeds a safe input length or parser recursion bound."""
+
+    code = "query_too_complex"
+
+
 class TrainingError(ExcelAssistantError):
     code = "training_error"
 

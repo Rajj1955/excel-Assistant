@@ -17,8 +17,8 @@ import inspect
 import pytest
 
 import excel_assistant.execution as execution
-from excel_assistant.errors import UnsupportedOperationError
-from excel_assistant.nlu import interpret_query
+from excel_assistant.errors import QueryTooComplexError, UnsupportedOperationError
+from excel_assistant.nlu import interpret_query, parse_conditions, preprocess_query
 from excel_assistant.schemas.nlu import (
     AggregateFunction,
     Intent,
@@ -261,3 +261,35 @@ def test_future_intents_are_recognised_with_a_later_phase(
     assert result.intent is intent
     assert intent_phase(intent) == required_phase
     assert required_phase > 1
+
+
+def test_long_query_is_rejected_with_typed_nlu_error() -> None:
+    query = "show employees where " + ("region is West and " * 500)
+
+    with pytest.raises(QueryTooComplexError) as info:
+        interpret_query(query)
+
+    assert info.value.code == "query_too_complex"
+    assert info.value.details["kind"] == "length"
+    assert info.value.details["length"] == len(query)
+
+
+def test_nested_filter_expression_is_rejected_at_the_parse_depth_bound() -> None:
+    query = ("not (" * 20) + "region is West" + (")" * 20)
+
+    with pytest.raises(QueryTooComplexError) as info:
+        parse_conditions(preprocess_query(query), max_depth=4)
+
+    assert info.value.code == "query_too_complex"
+    assert info.value.details["kind"] == "parse-depth"
+    assert info.value.details["limit"] == 4
+
+
+def test_long_flat_filter_chain_parses_without_recursion_error() -> None:
+    # This shape previously exhausted the Python stack inside predicate
+    # lookahead. Shallow lookahead keeps it linear and bounded by length.
+    query = "show employees where " + ("region is West and " * 400)
+
+    result = interpret_query(query).result
+
+    assert len(result.conditions) == 400

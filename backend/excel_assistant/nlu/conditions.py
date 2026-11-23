@@ -18,9 +18,12 @@ Negation is canonicalised before a condition is built:
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Final, TypeAlias
 
+from excel_assistant.errors import QueryTooComplexError
 from excel_assistant.nlu.negation import (
     COMPARISON_PHRASES,
     NegationAnalysis,
@@ -45,6 +48,11 @@ from excel_assistant.schemas.nlu import (
 )
 
 ConditionNode: TypeAlias = ConditionSpec | ConditionGroup
+
+#: Default bound on nested parser calls. Each predicate continuation costs
+#: several Python frames, so this stays well below the interpreter recursion
+#: limit while still accepting realistic multi-clause filters.
+DEFAULT_MAX_PARSE_DEPTH: Final[int] = 250
 
 _ROW_NOUNS: Final[frozenset[str]] = frozenset(
     {
@@ -583,11 +591,36 @@ class _ConditionParser:
         self,
         preprocessed: PreprocessedQuery,
         negation: NegationAnalysis,
+        *,
+        max_depth: int = DEFAULT_MAX_PARSE_DEPTH,
     ) -> None:
         self.preprocessed = preprocessed
         self.text = preprocessed.normalized
         self.negation = negation
         self.state = _ParseState()
+        self.max_depth = max_depth
+        self._depth = 0
+
+    @contextmanager
+    def _depth_guard(self) -> Iterator[None]:
+        """Reject pathological recursion before Python raises ``RecursionError``."""
+
+        self._depth += 1
+        attempted = self._depth
+        if attempted > self.max_depth:
+            self._depth -= 1
+            raise QueryTooComplexError(
+                "query filter expression exceeds the safe parsing depth",
+                details={
+                    "kind": "parse-depth",
+                    "limit": self.max_depth,
+                    "depth": attempted,
+                },
+            )
+        try:
+            yield
+        finally:
+            self._depth -= 1
 
     # ------------------------------------------------------------------
     # Entry points
@@ -667,20 +700,21 @@ class _ConditionParser:
     # ------------------------------------------------------------------
 
     def _parse_expression(self, pos: int) -> tuple[ConditionNode | None, int]:
-        left, pos = self._parse_term(pos)
-        if left is None:
-            return None, pos
+        with self._depth_guard():
+            left, pos = self._parse_term(pos)
+            if left is None:
+                return None, pos
 
-        while True:
-            after_connector = self._consume_connector(pos, {"or", "nor"})
-            if after_connector is None:
-                break
-            right, new_pos = self._parse_term(after_connector)
-            if right is None:
-                break
-            left = _or_nodes(left, right)
-            pos = new_pos
-        return left, pos
+            while True:
+                after_connector = self._consume_connector(pos, {"or", "nor"})
+                if after_connector is None:
+                    break
+                right, new_pos = self._parse_term(after_connector)
+                if right is None:
+                    break
+                left = _or_nodes(left, right)
+                pos = new_pos
+            return left, pos
 
     def _parse_term(self, pos: int) -> tuple[ConditionNode | None, int]:
         left, pos = self._parse_factor(pos)
@@ -699,47 +733,48 @@ class _ConditionParser:
         return left, pos
 
     def _parse_factor(self, pos: int) -> tuple[ConditionNode | None, int]:
-        pos = self._skip_whitespace(pos)
-        if pos >= len(self.text):
-            return None, pos
-
-        not_group = re.match(r"not\s*\(", self.text[pos:])
-        if not_group is not None:
-            inner_start = pos + not_group.end()
-            inner_end = self._matching_paren(inner_start - 1)
-            if inner_end is None:
+        with self._depth_guard():
+            pos = self._skip_whitespace(pos)
+            if pos >= len(self.text):
                 return None, pos
-            inner, _ = self._parse_expression(inner_start)
-            if inner is None:
+
+            not_group = re.match(r"not\s*\(", self.text[pos:])
+            if not_group is not None:
+                inner_start = pos + not_group.end()
+                inner_end = self._matching_paren(inner_start - 1)
+                if inner_end is None:
+                    return None, pos
+                inner, _ = self._parse_expression(inner_start)
+                if inner is None:
+                    return None, pos
+                return _negate_node(inner), inner_end + 1
+
+            if self.text[pos] == "(":
+                inner_end = self._matching_paren(pos)
+                if inner_end is None:
+                    return None, pos
+                inner, _ = self._parse_expression(pos + 1)
+                if inner is None:
+                    return None, pos
+                return inner, inner_end + 1
+
+            neither = re.match(r"neither\s+", self.text[pos:])
+            if neither is not None:
+                result = self._parse_neither(pos)
+                if result is not None:
+                    return result
+
+            not_predicate = re.match(r"not\s+(?!only\b)", self.text[pos:])
+            if not_predicate is not None:
+                inner, new_pos = self._parse_factor(pos + not_predicate.end())
+                if inner is not None:
+                    return _negate_node(inner), new_pos
                 return None, pos
-            return _negate_node(inner), inner_end + 1
 
-        if self.text[pos] == "(":
-            inner_end = self._matching_paren(pos)
-            if inner_end is None:
+            predicate = self._match_predicate(pos)
+            if predicate is None:
                 return None, pos
-            inner, _ = self._parse_expression(pos + 1)
-            if inner is None:
-                return None, pos
-            return inner, inner_end + 1
-
-        neither = re.match(r"neither\s+", self.text[pos:])
-        if neither is not None:
-            result = self._parse_neither(pos)
-            if result is not None:
-                return result
-
-        not_predicate = re.match(r"not\s+(?!only\b)", self.text[pos:])
-        if not_predicate is not None:
-            inner, new_pos = self._parse_factor(pos + not_predicate.end())
-            if inner is not None:
-                return _negate_node(inner), new_pos
-            return None, pos
-
-        predicate = self._match_predicate(pos)
-        if predicate is None:
-            return None, pos
-        return predicate.node, predicate.end
+            return predicate.node, predicate.end
 
     def _parse_neither(self, pos: int) -> tuple[ConditionNode | None, int] | None:
         nor_match = re.search(r"\s+nor\s+", self.text[pos:])
@@ -763,7 +798,23 @@ class _ConditionParser:
     # Predicate parsing
     # ------------------------------------------------------------------
 
-    def _match_predicate(self, pos: int) -> _PredicateMatch | None:
+    def _match_predicate(
+        self,
+        pos: int,
+        *,
+        allow_continuation: bool = True,
+    ) -> _PredicateMatch | None:
+        with self._depth_guard():
+            return self._match_predicate_unguarded(
+                pos, allow_continuation=allow_continuation
+            )
+
+    def _match_predicate_unguarded(
+        self,
+        pos: int,
+        *,
+        allow_continuation: bool = True,
+    ) -> _PredicateMatch | None:
         field_match = self._match_field(pos)
         if field_match is None:
             return None
@@ -832,8 +883,12 @@ class _ConditionParser:
                     first_value = self._match_value(operator_match.end)
                     if first_value is None:
                         return None
-                    value_matches, end = self._consume_value_continuation(
-                        operator_match.end, first_value
+                    value_matches, end = (
+                        self._consume_value_continuation(
+                            operator_match.end, first_value
+                        )
+                        if allow_continuation
+                        else ((first_value,), first_value.end)
                     )
 
             if (
@@ -1262,12 +1317,19 @@ class _ConditionParser:
         return tuple(values), pos
 
     def _peek_predicate(self, pos: int) -> _PredicateMatch | None:
-        """Parse a predicate without recording any evidence."""
+        """Look ahead for one predicate without recording evidence.
+
+        Value continuation is deliberately disabled here. Otherwise a long
+        ``field is value and field is value ...`` chain would make every lookahead
+        parse the remainder of the query and exhaust the Python stack.
+        """
 
         saved = self.state
         self.state = _ParseState()
         try:
-            return self._match_predicate(self._skip_whitespace(pos))
+            return self._match_predicate(
+                self._skip_whitespace(pos), allow_continuation=False
+            )
         finally:
             self.state = saved
 
@@ -1620,8 +1682,9 @@ def parse_conditions(
     preprocessed: PreprocessedQuery,
     *,
     negation: NegationAnalysis | None = None,
+    max_depth: int = DEFAULT_MAX_PARSE_DEPTH,
 ) -> ConditionParseResult:
     """Extract filter conditions and unresolved value evidence."""
 
     analysis = negation or detect_negation(preprocessed)
-    return _ConditionParser(preprocessed, analysis).parse()
+    return _ConditionParser(preprocessed, analysis, max_depth=max_depth).parse()

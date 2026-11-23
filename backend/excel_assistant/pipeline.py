@@ -28,6 +28,7 @@ from excel_assistant.enums import Decision, WritePolicy
 from excel_assistant.errors import (
     ConfigurationError,
     ExcelAssistantError,
+    QueryTooComplexError,
     UnsupportedOperationError,
 )
 from excel_assistant.execution import ExecutionBundle, execute_validated_plan_detailed
@@ -247,6 +248,15 @@ def run_query(
         return _execution_response(response, bundle, outcome, session_id=session_id)
     except ExcelAssistantError as exc:
         return AssistantResponse.from_error(session_id, exc)
+    except RecursionError:
+        # Defense in depth: pathological queries must never escape the facade.
+        return AssistantResponse.from_error(
+            session_id,
+            QueryTooComplexError(
+                "query exceeded safe processing depth",
+                details={"kind": "recursion"},
+            ),
+        )
     except ValidationError as exc:
         return AssistantResponse(
             session_id=session_id,

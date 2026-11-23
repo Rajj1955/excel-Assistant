@@ -69,6 +69,15 @@ class OrchestrationConfig(BaseModel):
         return self
 
 
+class QueryConfig(BaseModel):
+    """Safe input bounds for natural-language queries."""
+
+    model_config = ConfigDict(frozen=True)
+
+    max_chars: int = Field(default=8_192, ge=1, le=100_000)
+    max_parse_depth: int = Field(default=250, ge=1, le=1_000)
+
+
 class ConfidenceConfig(BaseModel):
     """Independent confidence dimensions and their gates."""
 
@@ -218,6 +227,7 @@ class AppConfig(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
+    query: QueryConfig = Field(default_factory=QueryConfig)
     confidence: ConfidenceConfig = Field(default_factory=ConfidenceConfig)
     orchestration: OrchestrationConfig = Field(default_factory=OrchestrationConfig)
     phase: PhaseConfig = Field(default_factory=PhaseConfig)
@@ -343,6 +353,10 @@ def load_config(*, backend_root: Path | None = None) -> AppConfig:
         else (backend_root or default_backend_root())
     ).resolve()
 
+    query = QueryConfig(
+        max_chars=_int_env("EXCEL_ASSISTANT_QUERY_MAX_CHARS", 8_192),
+        max_parse_depth=_int_env("EXCEL_ASSISTANT_QUERY_MAX_PARSE_DEPTH", 250),
+    )
     confidence = ConfidenceConfig(
         intent_threshold=_float_env("EXCEL_ASSISTANT_INTENT_THRESHOLD", 0.80),
         intent_top_two_gap=_float_env("EXCEL_ASSISTANT_INTENT_GAP", 0.10),
@@ -393,6 +407,7 @@ def load_config(*, backend_root: Path | None = None) -> AppConfig:
     )
 
     return AppConfig(
+        query=query,
         confidence=confidence,
         orchestration=orchestration,
         phase=phase,

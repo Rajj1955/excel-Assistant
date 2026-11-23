@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 from typing import Final
 
 from excel_assistant.config import AppConfig, ConfidenceConfig, load_config
+from excel_assistant.errors import QueryTooComplexError
 from excel_assistant.nlu.conditions import ConditionParseResult, parse_conditions
 from excel_assistant.nlu.entities import EntityExtraction, extract_entities
 from excel_assistant.nlu.negation import NegationAnalysis, detect_negation
@@ -637,9 +638,24 @@ class RuleEngine:
         return self._config
 
     def interpret(self, query: str) -> RuleInterpretation:
+        limit = self._config.query.max_chars
+        if len(query) > limit:
+            raise QueryTooComplexError(
+                "query exceeds the safe input length",
+                details={
+                    "kind": "length",
+                    "limit": limit,
+                    "length": len(query),
+                },
+            )
+
         preprocessed = preprocess_query(query)
         negation = detect_negation(preprocessed)
-        conditions = parse_conditions(preprocessed, negation=negation)
+        conditions = parse_conditions(
+            preprocessed,
+            negation=negation,
+            max_depth=self._config.query.max_parse_depth,
+        )
         decision = classify_intent(
             preprocessed,
             conditions=conditions,

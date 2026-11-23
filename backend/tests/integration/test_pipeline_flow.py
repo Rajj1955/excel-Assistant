@@ -220,6 +220,42 @@ def test_invalid_write_policy_is_a_typed_configuration_error(
     assert not (tmp_path / "book_assistant.xlsx").exists()
 
 
+def test_pathological_query_returns_typed_error_envelope(
+    tmp_path: Path, config: AppConfig
+) -> None:
+    source = _workbook(tmp_path)
+    query = "show employees where " + ("region is West and " * 500)
+
+    response = run_query(query, source, config=_static_config(config))
+
+    assert response.status is ResponseStatus.ERROR
+    assert response.error is not None
+    assert response.error.code == "query_too_complex"
+    assert response.error.details["kind"] == "length"
+    assert response.data == {}
+    assert not (tmp_path / "book_assistant.xlsx").exists()
+
+
+def test_recursion_error_is_contained_by_the_pipeline(
+    tmp_path: Path, config: AppConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _workbook(tmp_path)
+
+    def raise_recursion(*args: Any, **kwargs: Any) -> Any:
+        raise RecursionError
+
+    monkeypatch.setattr(pipeline, "orchestrate_query", raise_recursion)
+
+    response = run_query("sum salary", source, config=_static_config(config))
+
+    assert response.status is ResponseStatus.ERROR
+    assert response.error is not None
+    assert response.error.code == "query_too_complex"
+    assert response.error.details["kind"] == "recursion"
+    assert response.data == {}
+    assert not (tmp_path / "book_assistant.xlsx").exists()
+
+
 def test_source_mutation_after_planning_is_rejected_end_to_end(
     tmp_path: Path, config: AppConfig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
