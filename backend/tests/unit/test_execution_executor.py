@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
+import pandas as pd
 import pytest
 from openpyxl import Workbook
 
@@ -11,6 +13,7 @@ from excel_assistant.config import AppConfig
 from excel_assistant.enums import RecalcState
 from excel_assistant.errors import PlanningError
 from excel_assistant.execution.executor import (
+    _table_cell,
     execute_planned_outcome,
     execute_validated_plan,
     execute_validated_plan_detailed,
@@ -20,6 +23,7 @@ from excel_assistant.execution.executor import (
 from excel_assistant.planning import plan_operation
 from excel_assistant.schemas.nlu import AggregateFunction, EntityKind, Intent
 from excel_assistant.schemas.plan import EmitNode, OperationPlan, ScanNode
+from excel_assistant.schemas.execution import TableResult
 from excel_assistant.schemas.planning import PlanStatus, ValidatedPlan
 from excel_assistant.workbook.source import open_workbook_source
 from tests.planning_helpers import (
@@ -57,6 +61,19 @@ def _planned(config: AppConfig, schema: object) -> ValidatedPlan:
     assert outcome.status is PlanStatus.PLANNED
     assert outcome.plan is not None
     return outcome.plan
+
+
+def test_table_cells_are_strict_json_safe() -> None:
+    cells = (
+        _table_cell(pd.NaT),
+        _table_cell(float("inf")),
+        _table_cell(float("-inf")),
+        _table_cell(float("nan")),
+    )
+    assert cells == (None, None, None, None)
+
+    table = TableResult(columns=("value",), rows=tuple((cell,) for cell in cells))
+    json.dumps(table.model_dump(mode="json"), allow_nan=False)
 
 
 def test_execute_validated_plan_writes_formula_and_reports_independent_value(

@@ -464,7 +464,7 @@ def _scalar_value(value: IndependentValue) -> object:
 def _table_cell(value: Any) -> str | int | float | bool | None:
     """Convert one evaluated cell into a JSON/workbook-safe scalar."""
 
-    if value is None or value is pd.NA:
+    if value is None or value is pd.NA or value is pd.NaT:
         return None
     if isinstance(value, (bool, np.bool_)):
         return bool(value)
@@ -472,7 +472,7 @@ def _table_cell(value: Any) -> str | int | float | bool | None:
         return int(value)
     if isinstance(value, (float, np.floating)):
         number = float(value)
-        return None if math.isnan(number) else number
+        return number if math.isfinite(number) else None
     if isinstance(value, (datetime, date, time)):
         return value.isoformat()
     return str(value)
