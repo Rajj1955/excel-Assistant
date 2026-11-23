@@ -117,6 +117,7 @@ class WriteConfig(BaseModel):
     default_policy: WritePolicy = WritePolicy.COPY_ONLY
     output_suffix: str = "_assistant"
     results_sheet_name: str = "Assistant Results"
+    table_sheet_name: str = Field(default="Assistant Table", min_length=1)
     create_backup_in_place: bool = True
 
 

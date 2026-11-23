@@ -17,6 +17,7 @@ from excel_assistant.schemas.execution import (
     IndependentValue,
     SourceFormulaCell,
     SourceIntegrityReport,
+    TableResult,
 )
 
 pytestmark = pytest.mark.unit
@@ -109,6 +110,17 @@ def test_execution_result_rules() -> None:
         errors=("formula invalid",),
     )
     assert failed.errors == ("formula invalid",)
+
+
+def test_table_result_is_json_safe_and_counts_rows() -> None:
+    table = TableResult(
+        columns=("name", "score"),
+        rows=(("Ada", 9.5), ("Grace", None)),
+    )
+    assert table.row_count == 2
+    dumped = table.model_dump(mode="json")
+    assert dumped["rows"] == [["Ada", 9.5], ["Grace", None]]
+    assert dumped["row_count"] == 2
 
 
 def test_independent_value_is_tagged_as_pandas() -> None:

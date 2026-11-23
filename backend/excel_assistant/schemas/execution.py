@@ -185,6 +185,20 @@ class AuditEntry(BaseModel):
     warnings: tuple[str, ...] = ()
 
 
+class TableResult(BaseModel):
+    """A JSON-safe tabular result emitted by a validated plan."""
+
+    model_config = ConfigDict(frozen=True)
+
+    columns: tuple[str, ...]
+    rows: tuple[tuple[str | int | float | bool | None, ...], ...] = ()
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def row_count(self) -> int:
+        return len(self.rows)
+
+
 class ExecutionResult(BaseModel):
     """What the executor returns to the pipeline / UI layer."""
 
@@ -193,7 +207,9 @@ class ExecutionResult(BaseModel):
     status: ExecutionStatus
     message: str = Field(min_length=1)
     formula: FormulaSpec | None = None
+    formula_written: bool | None = None
     value: IndependentValue | None = None
+    table: TableResult | None = None
     output_path: str | None = None
     write_policy: WritePolicy = WritePolicy.COPY_ONLY
     audit: AuditEntry | None = None
@@ -205,10 +221,13 @@ class ExecutionResult(BaseModel):
     def recalc_state(self) -> RecalcState | None:
         """Excel recalculates written formulas on open; values are pending.
 
-        A pure independently computed value has no Excel-side recalculation,
-        so it reports ``None`` rather than inventing a pending state.
+        A generated formula that was not written has no Excel-side state, and a
+        pure independently computed value has no Excel-side recalculation. Both
+        report ``None`` rather than inventing a pending state.
         """
 
+        if self.formula_written is False:
+            return None
         return RecalcState.PENDING if self.formula is not None else None
 
     @model_validator(mode="after")

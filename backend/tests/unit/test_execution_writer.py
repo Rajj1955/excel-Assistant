@@ -19,6 +19,7 @@ from excel_assistant.schemas.execution import (
     AuditEntry,
     FormulaSpec,
     IndependentValue,
+    TableResult,
 )
 
 
@@ -91,6 +92,38 @@ def test_copy_only_writes_formula_audit_and_recalc_without_touching_source(
         assert results["D2"].value == "plan-test"
         assert results["I2"].value == "=SUM(A2:A3)"
         assert results["J2"].value == "30"
+    finally:
+        written.close()
+
+
+def test_table_result_is_written_to_a_dedicated_sheet(
+    config: AppConfig, tmp_path: Path
+) -> None:
+    source = _make_source(tmp_path / "book.xlsx")
+    table = TableResult(
+        columns=("name", "score", "missing"),
+        rows=(("Ada", 9.5, None), ("Grace", 10, "=1+1")),
+    )
+
+    outcome = write_execution_result(
+        source,
+        _audit(query="show rows"),
+        config=config,
+        table=table,
+        value=IndependentValue(value=2),
+    )
+
+    assert outcome.table_written is True
+    written = load_workbook(outcome.output_path, data_only=False)
+    try:
+        sheet = written[config.write.table_sheet_name]
+        assert [cell.value for cell in sheet[1]] == ["name", "score", "missing"]
+        assert sheet["A2"].value == "Ada"
+        assert sheet["B2"].value == 9.5
+        assert sheet["C2"].value is None
+        assert sheet["C3"].value == "=1+1"
+        assert sheet["C3"].data_type == "s"
+        assert "text-prefix-escaped" in outcome.warnings
     finally:
         written.close()
 

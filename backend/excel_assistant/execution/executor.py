@@ -10,8 +10,12 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from datetime import date, datetime, time
 from pathlib import Path
-from typing import Mapping
+from typing import Any, Mapping
+
+import numpy as np
+import pandas as pd
 
 from excel_assistant.config import AppConfig
 from excel_assistant.enums import WritePolicy
@@ -36,6 +40,7 @@ from excel_assistant.schemas.execution import (
     FormulaSpec,
     IndependentValue,
     SourceIntegrityReport,
+    TableResult,
     Tolerance,
     ValidationReport,
 )
@@ -204,6 +209,7 @@ def execute_validated_plan_detailed(
 
         evaluation = evaluate_plan(validated, source, schema, config)
         warnings = _merge(warnings, evaluation.warnings)
+        table = _table_from_frame(evaluation.frame)
 
         refs = dict(reference_values or {})
         for node_id, node_value in evaluation.node_values.items():
@@ -250,6 +256,7 @@ def execute_validated_plan_detailed(
             policy=chosen,
             formula=formula,
             value=evaluation.value,
+            table=table,
             output_path=output_path,
             expected_workbook_hash=source.sha256,
             expected_workbook_id=source.workbook_id,
@@ -258,9 +265,13 @@ def execute_validated_plan_detailed(
 
         result = ExecutionResult(
             status=ExecutionStatus.OK,
-            message=_success_message(formula, evaluation.value),
+            message=_success_message(
+                formula, evaluation.value, table, written.formula_written
+            ),
             formula=formula,
+            formula_written=written.formula_written,
             value=evaluation.value,
+            table=table,
             output_path=str(written.output_path),
             write_policy=chosen,
             audit=audit,
@@ -450,13 +461,58 @@ def _scalar_value(value: IndependentValue) -> object:
     return value.value
 
 
-def _success_message(formula: FormulaSpec | None, value: IndependentValue) -> str:
+def _table_cell(value: Any) -> str | int | float | bool | None:
+    """Convert one evaluated cell into a JSON/workbook-safe scalar."""
+
+    if value is None or value is pd.NA:
+        return None
+    if isinstance(value, (bool, np.bool_)):
+        return bool(value)
+    if isinstance(value, (int, np.integer)):
+        return int(value)
+    if isinstance(value, (float, np.floating)):
+        number = float(value)
+        return None if math.isnan(number) else number
+    if isinstance(value, (datetime, date, time)):
+        return value.isoformat()
+    return str(value)
+
+
+def _table_from_frame(frame: Any | None) -> TableResult | None:
+    """Freeze an evaluated dataframe into the immutable result contract."""
+
+    if frame is None:
+        return None
+    return TableResult(
+        columns=tuple(str(column) for column in frame.columns),
+        rows=tuple(
+            tuple(_table_cell(cell) for cell in row)
+            for row in frame.itertuples(index=False, name=None)
+        ),
+    )
+
+
+def _success_message(
+    formula: FormulaSpec | None,
+    value: IndependentValue,
+    table: TableResult | None,
+    formula_written: bool,
+) -> str:
     if value.error is not None:
         return f"Execution completed with independent error {value.error}"
     if value.is_nan:
         return "Execution completed with an undefined independent value"
+    if table is not None:
+        return (
+            f"Execution completed with {table.row_count} table row(s) "
+            f"and independent row count {value.value}"
+        )
     if formula is None:
         return f"Execution completed with independent value {value.value}"
+    if not formula_written:
+        return (
+            f"Formula generated but not written; independent value {value.value}"
+        )
     return f"Formula written; independent value {value.value} (Excel recalculation pending)"
 
 

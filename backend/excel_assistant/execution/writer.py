@@ -40,7 +40,12 @@ from excel_assistant.errors import (
     WorkbookStructureError,
 )
 from excel_assistant.planning.a1 import parse_a1_cell
-from excel_assistant.schemas.execution import AuditEntry, FormulaSpec, IndependentValue
+from excel_assistant.schemas.execution import (
+    AuditEntry,
+    FormulaSpec,
+    IndependentValue,
+    TableResult,
+)
 from excel_assistant.workbook.source import open_workbook_source
 
 _CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
@@ -69,6 +74,7 @@ class WriteOutcome:
     write_policy: WritePolicy
     backup_path: Path | None
     formula_written: bool
+    table_written: bool
     warnings: tuple[str, ...]
 
 
@@ -104,11 +110,12 @@ def write_execution_result(
     policy: WritePolicy | None = None,
     formula: FormulaSpec | None = None,
     value: IndependentValue | None = None,
+    table: TableResult | None = None,
     output_path: str | Path | None = None,
     expected_workbook_hash: str | None = None,
     expected_workbook_id: str | None = None,
 ) -> WriteOutcome:
-    """Write a formula and audit row using the configured write policy.
+    """Write a formula, optional result table and audit row under a write policy.
 
     ``policy`` is an explicit caller override; otherwise the configured default
     is used. ``COPY_ONLY`` never modifies the source file. Both in-place
@@ -174,6 +181,7 @@ def write_execution_result(
             policy=chosen,
             warnings=warnings,
         )
+        table_written = _write_table(workbook, table, config, warnings)
 
         destination.parent.mkdir(parents=True, exist_ok=True)
         temp_path = _make_temp_path(destination)
@@ -204,6 +212,7 @@ def write_execution_result(
             write_policy=chosen,
             backup_path=backup_path,
             formula_written=formula_written,
+            table_written=table_written,
             warnings=combined,
         )
     finally:
@@ -371,6 +380,31 @@ def _write_results_sheet(
     )
     for column, item in enumerate(row, start=1):
         _write_scalar(worksheet.cell(row=row_index, column=column), item, warnings)
+
+
+def _write_table(
+    workbook: Workbook,
+    table: TableResult | None,
+    config: AppConfig,
+    warnings: set[str],
+) -> bool:
+    """Materialise an emitted table in its own deterministic worksheet."""
+
+    if table is None:
+        return False
+    name = config.write.table_sheet_name
+    if not name:
+        raise ExecutionError("write.table_sheet_name must not be empty")
+    if name in workbook.sheetnames:
+        del workbook[name]
+        warnings.add("table-sheet-replaced")
+    worksheet = workbook.create_sheet(name)
+    for column, header in enumerate(table.columns, start=1):
+        _write_text(worksheet.cell(row=1, column=column), header, warnings)
+    for row_index, row in enumerate(table.rows, start=2):
+        for column, item in enumerate(row, start=1):
+            _write_scalar(worksheet.cell(row=row_index, column=column), item, warnings)
+    return True
 
 
 def _sheet_is_empty(worksheet: Any, width: int) -> bool:

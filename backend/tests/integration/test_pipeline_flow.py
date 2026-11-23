@@ -79,7 +79,8 @@ def test_run_query_produces_ok_envelope_and_validated_artifact(
     execution = response.data["execution"]
     assert "SUMIFS" in execution["formula"]["formula"]
     assert execution["value"]["value"] == 150.0
-    assert execution["recalc_state"] == "pending"
+    assert execution["formula_written"] is False
+    assert execution["recalc_state"] is None
 
     output = Path(execution["output_path"])
     assert output.exists()
@@ -90,6 +91,39 @@ def test_run_query_produces_ok_envelope_and_validated_artifact(
         results = written[config.write.results_sheet_name]
         assert results.cell(row=1, column=12).value == "workbook_hash"
         assert results.cell(row=2, column=12).value == source_hash
+    finally:
+        written.close()
+
+
+def test_table_query_returns_rows_and_writes_a_table_sheet(
+    tmp_path: Path, config: AppConfig
+) -> None:
+    source = _workbook(tmp_path)
+
+    response = run_query(
+        "show employees where region is West",
+        source,
+        config=_static_config(config),
+    )
+
+    assert response.status is ResponseStatus.OK
+    execution = response.data["execution"]
+    assert execution["formula"] is None
+    assert execution["table"] is not None
+    assert execution["table"]["columns"] == ["salary", "region"]
+    assert execution["table"]["rows"] == [[100, "West"], [50, "West"]]
+    assert execution["table"]["row_count"] == 2
+    assert execution["value"]["value"] == 2
+
+    output = Path(execution["output_path"])
+    written = load_workbook(output, data_only=True)
+    try:
+        table = written[config.write.table_sheet_name]
+        assert [cell.value for cell in table[1]] == ["salary", "region"]
+        assert table["A2"].value == 100
+        assert table["B2"].value == "West"
+        assert table["A3"].value == 50
+        assert table["B3"].value == "West"
     finally:
         written.close()
 
