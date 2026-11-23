@@ -39,6 +39,7 @@ from excel_assistant.schemas.api import (
     ResponseStatus,
 )
 from excel_assistant.schemas.execution import ExecutionStatus
+from excel_assistant.schemas.nlu import Intent
 from excel_assistant.schemas.planning import (
     PlanRejectionReason,
     PlanStatus,
@@ -67,6 +68,27 @@ _UNSUPPORTED_REJECTIONS = frozenset(
 
 def _combined_warnings(*groups: tuple[str, ...]) -> tuple[str, ...]:
     return tuple(dict.fromkeys(item for group in groups for item in group))
+
+
+def _schema_query_data(schema: WorkbookSchema) -> dict[str, Any]:
+    """Expose real workbook metadata for a schema query response."""
+
+    return {
+        "workbook_schema": schema.model_dump(mode="json"),
+        "columns": [
+            {
+                "sheet": sheet.name,
+                "letter": column.column_letter,
+                "key": column.key,
+                "header": column.header_original,
+                "header_path": list(column.header_path),
+                "type": column.data_type.value,
+                "is_empty_header": column.is_empty_header,
+            }
+            for sheet in schema.sheets
+            for column in sheet.columns
+        ],
+    }
 
 
 def _execution_data(bundle: ExecutionBundle) -> dict[str, Any]:
@@ -232,6 +254,10 @@ def run_query(
         schema = load_workbook_schema(
             str(workbook), header_config=header_config, sample_limit=sample_limit
         )
+        if decision.result.intent is Intent.SCHEMA_QUERY:
+            response = response.model_copy(
+                update={"data": {**response.data, **_schema_query_data(schema)}}
+            )
         outcome = plan_operation(decision, schema, active_config)
         if outcome.status is not PlanStatus.PLANNED:
             return _planning_response(response, outcome, session_id=session_id)

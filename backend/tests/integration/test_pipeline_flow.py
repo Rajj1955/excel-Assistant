@@ -130,6 +130,46 @@ def test_table_query_returns_rows_and_writes_a_table_sheet(
         written.close()
 
 
+def test_schema_query_returns_actual_column_information(
+    tmp_path: Path, config: AppConfig
+) -> None:
+    source = _workbook(tmp_path)
+
+    response = run_query(
+        "what columns are in this workbook",
+        source,
+        config=_static_config(config),
+    )
+
+    assert response.status is ResponseStatus.OK
+    assert response.data["columns"] == [
+        {
+            "sheet": "Employees",
+            "letter": "A",
+            "key": "Employees!A",
+            "header": "salary",
+            "header_path": ["salary"],
+            "type": "numeric",
+            "is_empty_header": False,
+        },
+        {
+            "sheet": "Employees",
+            "letter": "B",
+            "key": "Employees!B",
+            "header": "region",
+            "header_path": ["region"],
+            "type": "text",
+            "is_empty_header": False,
+        },
+    ]
+    schema_payload = response.data["workbook_schema"]
+    assert schema_payload["workbook_hash"] == _sha256(source)
+    assert [
+        column["header_original"] for column in schema_payload["sheets"][0]["columns"]
+    ] == ["salary", "region"]
+    response.model_dump(mode="json")
+
+
 def test_sorted_table_query_returns_rows_in_requested_order(
     tmp_path: Path, config: AppConfig
 ) -> None:
