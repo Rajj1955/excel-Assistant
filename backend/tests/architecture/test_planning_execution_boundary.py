@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from excel_assistant.errors import PlanningError
+from excel_assistant.formula.generator import _ALLOWED_NODES
 from excel_assistant.schemas.plan import (
     EmitNode,
     OperationPlan,
@@ -20,6 +21,19 @@ pytestmark = pytest.mark.architecture
 BACKEND_ROOT = Path(__file__).resolve().parents[2]
 PLANNING_ROOT = BACKEND_ROOT / "excel_assistant" / "planning"
 EXECUTION_ROOT = BACKEND_ROOT / "excel_assistant" / "execution"
+FORMULA_ROOT = BACKEND_ROOT / "excel_assistant" / "formula"
+
+
+def _imported_plan_nodes(path: Path) -> frozenset[str]:
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    return frozenset(
+        alias.asname or alias.name
+        for node in tree.body
+        if isinstance(node, ast.ImportFrom)
+        and node.module == "excel_assistant.schemas.plan"
+        for alias in node.names
+        if alias.name.endswith("Node")
+    )
 
 
 def _python_files(root: Path) -> list[Path]:
@@ -32,6 +46,24 @@ def _call_name(node: ast.Call) -> str:
     if isinstance(node.func, ast.Attribute):
         return node.func.attr
     return ""
+
+
+def test_planner_and_execution_share_the_phase_one_node_vocabulary() -> None:
+    expected = frozenset(
+        {
+            "ScanNode",
+            "FilterNode",
+            "AggregateNode",
+            "SortNode",
+            "EmitNode",
+            "WriteNode",
+        }
+    )
+
+    assert _imported_plan_nodes(PLANNING_ROOT / "planner.py") == expected
+    assert _imported_plan_nodes(EXECUTION_ROOT / "evaluator.py") == expected
+    assert _imported_plan_nodes(FORMULA_ROOT / "generator.py") == expected
+    assert {node.__name__ for node in _ALLOWED_NODES} == expected
 
 
 def test_planning_has_no_dynamic_import_or_hidden_reads() -> None:
