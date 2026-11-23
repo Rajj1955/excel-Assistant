@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-from enum import StrEnum
+import math
+from collections.abc import Mapping
+from enum import Enum, StrEnum
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from excel_assistant.errors import ExcelAssistantError, UnsupportedOperationError
 from excel_assistant.schemas.dialogue import ClarificationRequest, QuickReply
@@ -16,6 +18,33 @@ class ResponseStatus(StrEnum):
     CLARIFICATION_REQUIRED = "clarification_required"
     UNSUPPORTED = "unsupported"
     ERROR = "error"
+
+
+def _jsonable(value: Any, seen: frozenset[int] = frozenset()) -> Any:
+    """Convert arbitrary Pydantic error context into JSON-safe primitives."""
+
+    if value is None or isinstance(value, (str, int, bool)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else str(value)
+    if isinstance(value, Enum):
+        return _jsonable(value.value, seen)
+    if isinstance(value, Exception):
+        return {"type": type(value).__name__, "message": str(value)}
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    if isinstance(value, BaseModel):
+        return value.model_dump(mode="json")
+
+    identity = id(value)
+    if identity in seen:
+        return "<recursive>"
+    nested = seen | {identity}
+    if isinstance(value, Mapping):
+        return {str(key): _jsonable(item, nested) for key, item in value.items()}
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [_jsonable(item, nested) for item in value]
+    return str(value)
 
 
 class ErrorPayload(BaseModel):
@@ -32,6 +61,16 @@ class ErrorPayload(BaseModel):
             code=payload["code"],
             message=payload["message"],
             details=payload["details"],
+        )
+
+    @classmethod
+    def from_validation_error(cls, error: ValidationError) -> "ErrorPayload":
+        """Build a payload whose error context survives JSON serialization."""
+
+        return cls(
+            code="validation_error",
+            message=str(error),
+            details={"errors": _jsonable(error.errors())},
         )
 
 

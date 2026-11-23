@@ -262,11 +262,7 @@ def run_query(
             session_id=session_id,
             status=ResponseStatus.ERROR,
             message="request parameters were invalid",
-            error=ErrorPayload(
-                code="validation_error",
-                message=str(exc),
-                details={"errors": exc.errors()},
-            ),
+            error=ErrorPayload.from_validation_error(exc),
         )
 
 

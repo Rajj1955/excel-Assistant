@@ -8,10 +8,12 @@ from typing import Any
 
 import pytest
 from openpyxl import Workbook, load_workbook
+from pydantic import ValidationError
 
 from excel_assistant.config import AppConfig, OrchestrationConfig
 from excel_assistant.pipeline import run_query
 from excel_assistant.schemas.api import ResponseStatus
+from excel_assistant.schemas.workbook import HeaderConfig
 import excel_assistant.pipeline as pipeline
 
 pytestmark = pytest.mark.integration
@@ -254,6 +256,32 @@ def test_recursion_error_is_contained_by_the_pipeline(
     assert response.error.details["kind"] == "recursion"
     assert response.data == {}
     assert not (tmp_path / "book_assistant.xlsx").exists()
+
+
+def test_validation_error_envelope_is_json_serializable(
+    tmp_path: Path, config: AppConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _workbook(tmp_path)
+    try:
+        HeaderConfig.model_validate(
+            {"start_row": 1, "row_count": 2, "mode": "single"}
+        )
+    except ValidationError as exc:
+        captured = exc
+    else:  # pragma: no cover - the fixture above is intentionally invalid
+        pytest.fail("expected a Pydantic ValidationError")
+
+    def raise_validation(*args: Any, **kwargs: Any) -> Any:
+        raise captured
+
+    monkeypatch.setattr(pipeline, "orchestrate_query", raise_validation)
+
+    response = run_query("sum salary", source, config=_static_config(config))
+    payload = response.model_dump(mode="json")
+
+    assert payload["error"]["code"] == "validation_error"
+    errors = payload["error"]["details"]["errors"]
+    assert errors[0]["ctx"]["error"]["type"] == "ValueError"
 
 
 def test_source_mutation_after_planning_is_rejected_end_to_end(
