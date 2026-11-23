@@ -153,6 +153,34 @@ def test_explicit_in_place_with_backup_replaces_source(
         written.close()
 
 
+def test_failed_replacement_sweeps_new_backup(
+    config: AppConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _make_source(tmp_path / "book.xlsx")
+    before = source.read_bytes()
+
+    def fail_replace(source_path: Path, destination: Path) -> None:
+        raise WorkbookLockedError("locked", details={"path": str(destination)})
+
+    monkeypatch.setattr(
+        "excel_assistant.execution.writer._atomic_replace", fail_replace
+    )
+
+    with pytest.raises(WorkbookLockedError):
+        write_execution_result(
+            source,
+            _audit(),
+            config=config,
+            policy=WritePolicy.IN_PLACE_WITH_BACKUP,
+            formula=_formula(),
+            value=IndependentValue(value=30),
+        )
+
+    assert source.read_bytes() == before
+    assert not list(tmp_path.glob("*.bak"))
+    assert not list(tmp_path.glob(".*"))
+
+
 def test_locked_source_raises_typed_error(config: AppConfig, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     source = _make_source(tmp_path / "book.xlsx")
     original_open = Path.open

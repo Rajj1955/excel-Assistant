@@ -32,6 +32,7 @@ from excel_assistant.config import AppConfig
 from excel_assistant.enums import WritePolicy
 from excel_assistant.errors import (
     ConfigurationError,
+    ExcelAssistantError,
     ExecutionError,
     PlanningError,
     StaleWorkbookError,
@@ -203,7 +204,19 @@ def write_execution_result(
                     "in-place writes require write.create_backup_in_place=true"
                 )
             backup_path = _create_backup(resolved_source)
-        _atomic_replace(temp_path, destination)
+        try:
+            _atomic_replace(temp_path, destination)
+        except ExcelAssistantError:
+            # os.replace() is atomic: a failure leaves the source untouched, so
+            # the backup just created has no recovery role. Sweep it instead of
+            # leaving an un-swept artefact behind.
+            if backup_path is not None:
+                try:
+                    backup_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                backup_path = None
+            raise
         temp_path = None
 
         combined = tuple(dict.fromkeys((*audit.warnings, *sorted(warnings))))
