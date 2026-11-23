@@ -26,6 +26,7 @@ from excel_assistant.schemas.plan import (
     SortNode,
     WriteContent,
     WriteNode,
+    plan_id_from_ast,
 )
 from excel_assistant.schemas.planning import PlanRejectionReason
 from excel_assistant.schemas.workbook import ColumnType
@@ -39,7 +40,9 @@ def _field(header: str = "salary", letter: str = "A") -> FieldRef:
 
 
 def _plan(*nodes: Any, schema_version: int = 1) -> OperationPlan:
-    return OperationPlan(plan_id="plan-test", query="test", nodes=nodes, schema_version=schema_version)
+    return OperationPlan.from_nodes(
+        nodes, query="test", schema_version=schema_version
+    )
 
 
 def _failure(plan: OperationPlan, config: AppConfig, schema: Any) -> PlanningError:
@@ -69,21 +72,22 @@ def test_rejects_unknown_scan_sheet(config: AppConfig) -> None:
 
 
 def test_rejects_aggregate_without_target_field(config: AppConfig) -> None:
+    nodes = (
+        ScanNode(id="scan1", sheet="Employees"),
+        AggregateNode.model_construct(
+            id="aggregate1",
+            node="aggregate",
+            function=AggregateFunction.SUM,
+            field=None,
+            output_alias=None,
+        ),
+        _emit("aggregate1"),
+    )
     plan = OperationPlan.model_construct(
-        plan_id="plan-test",
+        plan_id=plan_id_from_ast(nodes),
         query="test",
         schema_version=1,
-        nodes=(
-            ScanNode(id="scan1", sheet="Employees"),
-            AggregateNode.model_construct(
-                id="aggregate1",
-                node="aggregate",
-                function=AggregateFunction.SUM,
-                field=None,
-                output_alias=None,
-            ),
-            _emit("aggregate1"),
-        ),
+        nodes=nodes,
     )
     error = _failure(plan, config, make_schema())
     assert "no target field" in error.message

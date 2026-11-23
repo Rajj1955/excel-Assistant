@@ -57,7 +57,7 @@ def _field(header: str = "salary", letter: str = "A", sheet: str = "Employees") 
 
 
 def _plan(*nodes: Any, query: str = "test query") -> OperationPlan:
-    return OperationPlan(plan_id="plan-test", query=query, nodes=nodes)
+    return OperationPlan.from_nodes(nodes, query=query)
 
 
 def _valid_plan() -> OperationPlan:

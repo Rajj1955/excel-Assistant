@@ -109,6 +109,18 @@ def test_plan_serialization_round_trip_is_canonical(config: AppConfig) -> None:
     )
 
 
+def test_deserialize_rejects_forged_plan_id(config: AppConfig) -> None:
+    plan = _make_plan()
+    payload = json.loads(serialize_plan(plan))
+    payload["plan_id"] = "plan-FORGED"
+
+    with pytest.raises(PlanningError) as info:
+        deserialize_plan(payload, config, make_schema())
+
+    assert info.value.details["reason"] == PlanRejectionReason.INVALID_PLAN.value
+    assert info.value.details["expected_plan_id"] == plan.plan_id
+
+
 def test_deserialize_rejects_extra_and_coerced_fields(config: AppConfig) -> None:
     plan = _make_plan()
     payload = json.loads(serialize_plan(plan))
@@ -131,10 +143,8 @@ def test_deserialize_rejects_malformed_json(config: AppConfig) -> None:
 
 
 def _make_plan() -> OperationPlan:
-    return OperationPlan(
-        plan_id="plan-test",
-        query="sum salary",
-        nodes=(
+    return OperationPlan.from_nodes(
+        (
             ScanNode(id="scan1", sheet="Employees"),
             AggregateNode(
                 id="aggregate1",
@@ -143,4 +153,5 @@ def _make_plan() -> OperationPlan:
             ),
             EmitNode(id="emit1", source_node="aggregate1"),
         ),
+        query="sum salary",
     )

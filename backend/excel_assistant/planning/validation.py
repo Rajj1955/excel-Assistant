@@ -40,6 +40,7 @@ from excel_assistant.schemas.plan import (
     SortNode,
     WriteContent,
     WriteNode,
+    plan_id_from_ast,
     validate_phase,
 )
 from excel_assistant.schemas.planning import (
@@ -432,6 +433,16 @@ def validate_plan(
             f"unsupported AST schema version {plan.schema_version}",
             schema_version=plan.schema_version,
             supported=sorted(_SUPPORTED_SCHEMA_VERSIONS),
+        )
+
+    expected_plan_id = plan_id_from_ast(
+        plan.nodes, schema_version=plan.schema_version
+    )
+    if plan.plan_id != expected_plan_id:
+        raise _invalid(
+            "plan_id does not match the content-addressed AST",
+            plan_id=plan.plan_id,
+            expected_plan_id=expected_plan_id,
         )
 
     try:

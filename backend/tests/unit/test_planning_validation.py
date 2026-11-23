@@ -38,13 +38,27 @@ def _field(header: str = "salary", letter: str = "A") -> FieldRef:
 
 
 def _plan(*nodes: Any, query: str = "test query") -> OperationPlan:
-    return OperationPlan(plan_id="plan-test", query=query, nodes=nodes)
+    return OperationPlan.from_nodes(nodes, query=query)
 
 
 def _failure(plan: Any, config: AppConfig, schema: Any) -> PlanningError:
     with pytest.raises(PlanningError) as info:
         validate_plan(plan, config, schema)
     return info.value
+
+
+def test_validate_plan_rejects_forged_plan_id(config: AppConfig) -> None:
+    plan = _plan(
+        ScanNode(id="scan1", sheet="Employees"),
+        EmitNode(id="emit1", source_node="scan1"),
+    )
+    forged = plan.model_copy(update={"plan_id": "plan-FORGED"})
+
+    failure = _failure(forged, config, make_schema())
+
+    assert failure.details["reason"] == PlanRejectionReason.INVALID_PLAN.value
+    assert failure.details["expected_plan_id"] == plan.plan_id
+    assert failure.details["plan_id"] == "plan-FORGED"
 
 
 def test_validate_plan_accepts_canonical_plan_without_mutation(config: AppConfig) -> None:

@@ -17,7 +17,7 @@ from pydantic import ValidationError
 
 from excel_assistant.errors import PlanningError
 from excel_assistant.planning.errors import planning_error, validation_error
-from excel_assistant.schemas.plan import OperationPlan
+from excel_assistant.schemas.plan import OperationPlan, plan_id_from_ast
 from excel_assistant.schemas.planning import PlanRejectionReason, ValidatedPlan
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -164,6 +164,14 @@ def deserialize_plan(
     rebuilt = json.loads(canonical_json(plan.model_dump(mode="json")))
     if canonical_json(rebuilt) != canonical_json(raw):
         raise _invalid("plan payload contains unknown, missing or coerced fields")
+
+    expected_plan_id = plan_id_from_ast(plan.nodes, schema_version=plan.schema_version)
+    if plan.plan_id != expected_plan_id:
+        raise _invalid(
+            "plan_id does not match the content-addressed AST",
+            plan_id=plan.plan_id,
+            expected_plan_id=expected_plan_id,
+        )
 
     # Deferred import avoids a planner -> serialization -> validation cycle.
     from excel_assistant.planning.validation import validate_plan
