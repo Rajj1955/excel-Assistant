@@ -270,13 +270,19 @@ def _dedupe_values(values: tuple[object, ...]) -> tuple[object, ...]:
 
 
 def _mask_literal(cell_range: str, operator: ComparisonOperator, value: object) -> str:
-    """Format a mask comparison with case-insensitive text semantics."""
+    """Format a mask comparison with case-insensitive text semantics.
+
+    Excel error cells in a criteria range propagate through direct comparisons
+    and ``UPPER``. ``IFERROR`` maps them to a non-match, which is how the
+    independent evaluator treats them. A negated group still sees the resulting
+    zero and therefore keeps the same truth value as the evaluator.
+    """
 
     operator_text = _MASK_OPERATOR[operator]
     if isinstance(value, str):
         escaped = value.replace('"', '""').upper()
-        return f"(UPPER({cell_range}){operator_text}\"{escaped}\")"
-    return f"({cell_range}{operator_text}{_literal_for_mask(value)})"
+        return f"IFERROR(UPPER({cell_range}){operator_text}\"{escaped}\",0)"
+    return f"IFERROR({cell_range}{operator_text}{_literal_for_mask(value)},0)"
 
 
 # ---------------------------------------------------------------------------

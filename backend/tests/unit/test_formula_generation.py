@@ -398,10 +398,10 @@ def test_or_group_uses_sumproduct_mask(config: AppConfig) -> None:
     )
     assert spec is not None
     assert spec.formula == (
-        "=SUMPRODUCT(((UPPER('Employees'!B2:B11)=\"WEST\")+"
-        "(UPPER('Employees'!B2:B11)=\"EAST\")>0)*'Employees'!A2:A11)"
+        "=SUMPRODUCT((IFERROR(UPPER('Employees'!B2:B11)=\"WEST\",0)+"
+        "IFERROR(UPPER('Employees'!B2:B11)=\"EAST\",0)>0)*'Employees'!A2:A11)"
     )
-    assert spec.functions_used == ("SUMPRODUCT", "UPPER")
+    assert spec.functions_used == ("SUMPRODUCT", "IFERROR", "UPPER")
 
 
 def test_or_group_count_and_average(config: AppConfig) -> None:
@@ -446,7 +446,7 @@ def test_negated_group_uses_inverse_mask(config: AppConfig) -> None:
     )
     assert spec is not None
     assert "(1-(" in spec.formula
-    assert spec.functions_used == ("SUMPRODUCT",)
+    assert spec.functions_used == ("SUMPRODUCT", "IFERROR")
 
 
 def test_min_max_with_or_filter_is_typed_rejection(config: AppConfig) -> None:
@@ -534,8 +534,8 @@ def test_reference_value_in_or_mask(config: AppConfig) -> None:
     )
     spec = _generate(nodes, config, schema, reference_values={"aggregate1": 50000})
     assert spec is not None
-    assert "('Employees'!A2:A11>50000)" in spec.formula
-    assert spec.functions_used == ("SUMPRODUCT", "UPPER")
+    assert "IFERROR('Employees'!A2:A11>50000,0)" in spec.formula
+    assert spec.functions_used == ("SUMPRODUCT", "IFERROR", "UPPER")
 
 
 # ---------------------------------------------------------------------------

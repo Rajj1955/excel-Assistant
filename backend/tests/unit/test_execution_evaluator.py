@@ -653,6 +653,52 @@ def test_paired_filtered_fieldless_count_uses_numeric_mask(
     assert outcome.value.value == 5
 
 
+def test_paired_criteria_error_is_ignored_by_formula_and_evaluator(
+    config: AppConfig, tmp_path: Path
+) -> None:
+    path = tmp_path / "criteria_error.xlsx"
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = SHEET
+    sheet.append(["name", "region", "salary"])
+    sheet.append(["Ann", "West", 100])
+    sheet.append(["Bob", "#DIV/0!", 500])
+    sheet.append(["Cid", "east", 50])
+    workbook.save(path)
+    schema = _typed_schema(
+        load_workbook_schema(str(path)),
+        {
+            "A": ColumnType.TEXT,
+            "B": ColumnType.TEXT,
+            "C": ColumnType.NUMERIC,
+        },
+    )
+    tree = FilterGroup(
+        operator=LogicalOperator.OR,
+        conditions=(
+            Condition(field=REGION, operator=ComparisonOperator.EQ, value="West"),
+            Condition(field=REGION, operator=ComparisonOperator.EQ, value="East"),
+        ),
+    )
+
+    with open_workbook_source(path) as source:
+        spec, outcome = _paired(
+            _value_nodes(AggregateFunction.SUM, SALARY, condition_tree=tree),
+            config,
+            schema,
+            source,
+        )
+        assert spec is not None
+        assert "IFERROR(UPPER('Employees'!B2:B4)=\"WEST\",0)" in spec.formula
+        assert "IFERROR" in spec.functions_used
+        region_values = _covered_values(source, SHEET, spec.formula, "B")
+        assert "#DIV/0!" in region_values
+
+    # The errored criteria cell contributes 500 in Excel only if the error is
+    # propagated; both paths must ignore it and produce 100 + 50.
+    assert outcome.value.value == 150
+
+
 def test_paired_or_average_and_count_exclude_non_numeric_values(
     config: AppConfig, blank_salary_workbook, blank_salary_source
 ) -> None:
