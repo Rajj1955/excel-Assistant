@@ -1,0 +1,493 @@
+"""Safe workbook writing for Step 7 executions.
+
+This module is the only Step 7 component that mutates workbook files. It never
+reads natural language and never accepts a raw plan. All writes are driven by
+already generated :class:`FormulaSpec` values and immutable audit records.
+
+The default policy copies the source workbook to ``<name>_assistant.xlsx``.
+In-place policies require an explicit caller choice, create a timestamped
+backup when configured, and replace the target with an atomic ``os.replace``.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import shutil
+import tempfile
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+from zipfile import BadZipFile
+from xml.etree.ElementTree import ParseError
+
+from openpyxl import load_workbook
+from openpyxl.utils.exceptions import InvalidFileException
+from openpyxl.workbook.properties import CalcProperties
+from openpyxl.workbook.workbook import Workbook
+
+from excel_assistant.config import AppConfig
+from excel_assistant.enums import WritePolicy
+from excel_assistant.errors import (
+    ConfigurationError,
+    ExecutionError,
+    PlanningError,
+    StaleWorkbookError,
+    WorkbookError,
+    WorkbookLockedError,
+    WorkbookStructureError,
+)
+from excel_assistant.planning.a1 import parse_a1_cell
+from excel_assistant.schemas.execution import AuditEntry, FormulaSpec, IndependentValue
+from excel_assistant.workbook.source import open_workbook_source
+
+_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
+_UNSAFE_TEXT_PREFIXES = ("=", "+", "-", "@")
+_RESULTS_HEADERS = (
+    "run_id",
+    "timestamp",
+    "query",
+    "plan_id",
+    "ast_hash",
+    "source_path",
+    "output_path",
+    "write_policy",
+    "formula",
+    "independent_value",
+    "warnings",
+    "workbook_hash",
+)
+
+
+@dataclass(frozen=True)
+class WriteOutcome:
+    """What the safe writer actually did to disk."""
+
+    output_path: Path
+    write_policy: WritePolicy
+    backup_path: Path | None
+    formula_written: bool
+    warnings: tuple[str, ...]
+
+
+def resolve_output_path(
+    source_path: str | Path,
+    config: AppConfig,
+    *,
+    policy: WritePolicy | None = None,
+) -> Path:
+    """Return the destination implied by ``policy`` without touching disk."""
+
+    path = Path(source_path).expanduser().resolve()
+    chosen = policy or config.write.default_policy
+    if chosen is WritePolicy.COPY_ONLY:
+        suffix = config.write.output_suffix
+        if not suffix:
+            raise ConfigurationError("write.output_suffix must not be empty")
+        destination = path.with_name(f"{path.stem}{suffix}{path.suffix}")
+        if destination == path:
+            raise ExecutionError(
+                "copy-only output path must differ from the source workbook",
+                details={"source_path": str(path)},
+            )
+        return destination
+    return path
+
+
+def write_execution_result(
+    source_path: str | Path,
+    audit: AuditEntry,
+    *,
+    config: AppConfig,
+    policy: WritePolicy | None = None,
+    formula: FormulaSpec | None = None,
+    value: IndependentValue | None = None,
+    output_path: str | Path | None = None,
+    expected_workbook_hash: str | None = None,
+    expected_workbook_id: str | None = None,
+) -> WriteOutcome:
+    """Write a formula and audit row using the configured write policy.
+
+    ``policy`` is an explicit caller override; otherwise the configured default
+    is used. ``COPY_ONLY`` never modifies the source file. Both in-place
+    policies replace the source through a temporary file and ``os.replace``.
+    When expected workbook identity is supplied, it is checked on open and again
+    immediately before replacement to reject stale or TOCTOU writes.
+    """
+
+    with open_workbook_source(source_path) as source:
+        resolved_source = source.path
+        is_macro_enabled = source.is_macro_enabled
+        _check_expected_identity(
+            source.sha256,
+            source.workbook_id,
+            resolved_source,
+            expected_workbook_hash,
+            expected_workbook_id,
+        )
+
+    chosen = policy or config.write.default_policy
+    if output_path is None:
+        destination = resolve_output_path(resolved_source, config, policy=chosen)
+    else:
+        destination = Path(output_path).expanduser().resolve()
+        if chosen is WritePolicy.COPY_ONLY and destination == resolved_source:
+            raise ExecutionError(
+                "copy-only output path must differ from the source workbook",
+                details={"source_path": str(resolved_source)},
+            )
+        if chosen is not WritePolicy.COPY_ONLY and destination != resolved_source:
+            raise ExecutionError(
+                "an in-place policy cannot write to a different output path",
+                details={
+                    "source_path": str(resolved_source),
+                    "output_path": str(destination),
+                    "write_policy": chosen.value,
+                },
+            )
+
+    if destination.suffix.lower() not in {".xlsx", ".xlsm"}:
+        raise ExecutionError(
+            "output workbooks must use .xlsx or .xlsm",
+            details={"output_path": str(destination), "suffix": destination.suffix},
+        )
+
+    in_place = chosen is not WritePolicy.COPY_ONLY
+    if in_place:
+        _probe_writable(resolved_source)
+
+    workbook = _load_writable_workbook(resolved_source, is_macro_enabled)
+    warnings: set[str] = set()
+    temp_path: Path | None = None
+    backup_path: Path | None = None
+    try:
+        _enable_full_recalculation(workbook)
+        formula_written = _write_formula(workbook, formula, warnings)
+        _write_results_sheet(
+            workbook,
+            audit=audit,
+            config=config,
+            value=value,
+            output_path=destination,
+            policy=chosen,
+            warnings=warnings,
+        )
+
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        temp_path = _make_temp_path(destination)
+        _save_workbook(workbook, temp_path)
+
+        if expected_workbook_hash or expected_workbook_id:
+            current_hash = _file_sha256(resolved_source)
+            _check_expected_identity(
+                current_hash,
+                f"wb_{current_hash[:32]}",
+                resolved_source,
+                expected_workbook_hash,
+                expected_workbook_id,
+            )
+
+        if chosen is WritePolicy.IN_PLACE_WITH_BACKUP:
+            if not config.write.create_backup_in_place:
+                raise ConfigurationError(
+                    "in-place writes require write.create_backup_in_place=true"
+                )
+            backup_path = _create_backup(resolved_source)
+        _atomic_replace(temp_path, destination)
+        temp_path = None
+
+        combined = tuple(dict.fromkeys((*audit.warnings, *sorted(warnings))))
+        return WriteOutcome(
+            output_path=destination,
+            write_policy=chosen,
+            backup_path=backup_path,
+            formula_written=formula_written,
+            warnings=combined,
+        )
+    finally:
+        workbook.close()
+        if temp_path is not None:
+            try:
+                temp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _check_expected_identity(
+    current_hash: str,
+    current_id: str,
+    path: Path,
+    expected_hash: str | None,
+    expected_id: str | None,
+) -> None:
+    mismatches: dict[str, object] = {}
+    if expected_hash and current_hash != expected_hash:
+        mismatches["workbook_hash"] = {
+            "expected": expected_hash,
+            "actual": current_hash,
+        }
+    if expected_id and current_id != expected_id:
+        mismatches["workbook_id"] = {"expected": expected_id, "actual": current_id}
+    if mismatches:
+        raise StaleWorkbookError(
+            f"Workbook changed before writing: {path}",
+            details={"path": str(path), "mismatches": mismatches},
+        )
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _probe_writable(path: Path) -> None:
+    try:
+        with path.open("r+b"):
+            pass
+    except PermissionError as exc:
+        raise WorkbookLockedError(
+            f"Workbook is locked or not writable: {path}",
+            details={"path": str(path)},
+        ) from exc
+    except OSError as exc:
+        raise WorkbookError(
+            f"Workbook could not be opened for writing: {path}",
+            details={"path": str(path), "reason": str(exc)},
+        ) from exc
+
+
+def _load_writable_workbook(path: Path, is_macro_enabled: bool) -> Workbook:
+    try:
+        return load_workbook(
+            filename=path,
+            read_only=False,
+            data_only=False,
+            keep_vba=is_macro_enabled,
+            keep_links=False,
+        )
+    except PermissionError as exc:
+        raise WorkbookLockedError(
+            f"Workbook is locked or not writable: {path}",
+            details={"path": str(path)},
+        ) from exc
+    except (InvalidFileException, BadZipFile, KeyError, ValueError, ParseError) as exc:
+        raise WorkbookError(
+            f"Workbook could not be loaded for writing: {path}",
+            details={"path": str(path), "reason": type(exc).__name__},
+        ) from exc
+    except OSError as exc:
+        raise WorkbookError(
+            f"Workbook could not be opened for writing: {path}",
+            details={"path": str(path), "reason": str(exc)},
+        ) from exc
+
+
+def _enable_full_recalculation(workbook: Workbook) -> None:
+    if workbook.calculation is None:
+        workbook.calculation = CalcProperties(fullCalcOnLoad=True)
+    else:
+        workbook.calculation.fullCalcOnLoad = True
+
+
+def _write_formula(
+    workbook: Workbook,
+    formula: FormulaSpec | None,
+    warnings: set[str],
+) -> bool:
+    if formula is None:
+        return False
+    if formula.target_cell is None:
+        warnings.add("formula-not-written-without-target")
+        return False
+    try:
+        target = parse_a1_cell(formula.target_cell, node_id="formula-target")
+    except PlanningError as exc:
+        raise ExecutionError(
+            "generated formula has an invalid A1 target",
+            details={"target_cell": formula.target_cell, "reason": exc.message},
+        ) from exc
+    if formula.target_sheet not in workbook.sheetnames:
+        raise WorkbookStructureError(
+            f"formula target sheet {formula.target_sheet!r} does not exist",
+            details={
+                "sheet": formula.target_sheet,
+                "available_sheets": tuple(workbook.sheetnames),
+            },
+        )
+    worksheet = workbook[formula.target_sheet]
+    if not formula.formula.startswith("="):
+        raise ExecutionError(
+            "generated formula does not start with '='",
+            details={"formula": formula.formula},
+        )
+    worksheet[target] = formula.formula
+    return True
+
+
+def _write_results_sheet(
+    workbook: Workbook,
+    *,
+    audit: AuditEntry,
+    config: AppConfig,
+    value: IndependentValue | None,
+    output_path: Path,
+    policy: WritePolicy,
+    warnings: set[str],
+) -> None:
+    name = config.write.results_sheet_name
+    worksheet = workbook[name] if name in workbook.sheetnames else workbook.create_sheet(name)
+    if _sheet_is_empty(worksheet, len(_RESULTS_HEADERS)):
+        for column, header in enumerate(_RESULTS_HEADERS, start=1):
+            _write_text(worksheet.cell(row=1, column=column), header, warnings)
+        row_index = 2
+    else:
+        row_index = worksheet.max_row + 1
+        # Results sheets written before workbook_hash was added have a legacy
+        # 11-column header. Fill in any missing headers without moving the old
+        # columns or existing rows.
+        for column, header in enumerate(_RESULTS_HEADERS, start=1):
+            if worksheet.cell(row=1, column=column).value is None:
+                _write_text(worksheet.cell(row=1, column=column), header, warnings)
+
+    combined_warnings = tuple(dict.fromkeys((*audit.warnings, *sorted(warnings))))
+    row: tuple[Any, ...] = (
+        audit.run_id,
+        audit.timestamp.isoformat(),
+        audit.query,
+        audit.plan_id,
+        audit.ast_hash,
+        audit.source_path,
+        str(output_path),
+        policy.value,
+        audit.formula or "",
+        _serialize_value(value),
+        "|".join(combined_warnings),
+        audit.workbook_hash or "",
+    )
+    for column, item in enumerate(row, start=1):
+        _write_scalar(worksheet.cell(row=row_index, column=column), item, warnings)
+
+
+def _sheet_is_empty(worksheet: Any, width: int) -> bool:
+    if worksheet.max_row > 1:
+        return False
+    return all(worksheet.cell(row=1, column=index).value is None for index in range(1, width + 1))
+
+
+def _write_scalar(cell: Any, value: Any, warnings: set[str]) -> None:
+    if value is None:
+        cell.value = None
+    elif isinstance(value, str):
+        _write_text(cell, value, warnings)
+    else:
+        cell.value = value
+
+
+def _write_text(cell: Any, value: str, warnings: set[str]) -> None:
+    cleaned = _CONTROL_CHARS.sub("", value)
+    if cleaned != value:
+        warnings.add("control-characters-removed")
+    cell.value = cleaned
+    if cleaned.startswith(_UNSAFE_TEXT_PREFIXES):
+        cell.data_type = "s"
+        warnings.add("text-prefix-escaped")
+
+
+def _serialize_value(value: IndependentValue | None) -> str:
+    if value is None:
+        return ""
+    if value.error is not None:
+        return value.error
+    if value.is_nan:
+        return "NaN"
+    return str(value.value)
+
+
+def _make_temp_path(destination: Path) -> Path:
+    try:
+        descriptor, name = tempfile.mkstemp(
+            prefix=f".{destination.stem}-",
+            suffix=destination.suffix,
+            dir=destination.parent,
+        )
+    except OSError as exc:
+        raise ExecutionError(
+            f"Could not create a temporary workbook next to {destination}",
+            details={"destination": str(destination), "reason": str(exc)},
+        ) from exc
+    os.close(descriptor)
+    return Path(name)
+
+
+def _save_workbook(workbook: Workbook, destination: Path) -> None:
+    try:
+        workbook.save(destination)
+    except PermissionError as exc:
+        raise WorkbookLockedError(
+            f"Workbook is locked or not writable: {destination}",
+            details={"path": str(destination)},
+        ) from exc
+    except (OSError, ValueError, InvalidFileException, BadZipFile) as exc:
+        raise ExecutionError(
+            "The output workbook could not be saved",
+            details={"path": str(destination), "reason": type(exc).__name__},
+        ) from exc
+
+
+def _atomic_replace(source: Path, destination: Path) -> None:
+    try:
+        os.replace(source, destination)
+    except PermissionError as exc:
+        raise WorkbookLockedError(
+            f"Workbook is locked and cannot be replaced: {destination}",
+            details={"path": str(destination)},
+        ) from exc
+    except OSError as exc:
+        raise ExecutionError(
+            f"The output workbook could not be atomically replaced: {destination}",
+            details={
+                "source": str(source),
+                "destination": str(destination),
+                "reason": str(exc),
+            },
+        ) from exc
+
+
+def _create_backup(source: Path) -> Path:
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    candidate = source.with_name(f"{source.stem}{source.suffix}.{timestamp}.bak")
+    counter = 1
+    while candidate.exists():
+        candidate = source.with_name(
+            f"{source.stem}{source.suffix}.{timestamp}-{counter}.bak"
+        )
+        counter += 1
+    try:
+        shutil.copy2(source, candidate)
+    except PermissionError as exc:
+        raise WorkbookLockedError(
+            f"Workbook is locked and cannot be backed up: {source}",
+            details={"path": str(source), "backup_path": str(candidate)},
+        ) from exc
+    except OSError as exc:
+        raise ExecutionError(
+            "The source workbook could not be backed up",
+            details={
+                "source": str(source),
+                "backup_path": str(candidate),
+                "reason": str(exc),
+            },
+        ) from exc
+    return candidate
+
+
+__all__ = [
+    "WriteOutcome",
+    "resolve_output_path",
+    "write_execution_result",
+]

@@ -1,0 +1,696 @@
+"""Rules-first intent classification and NLU orchestration.
+
+The rule engine is the precision layer. It runs without spaCy, sentence
+transformers or scikit-learn, so it is always available (degradation level L4).
+Every rule is explicit and inspectable; a later semantic layer may only add
+recall when the rules are not confident, never override high-confidence rules.
+
+Intent dominance is deliberate rather than a raw maximum:
+
+* an explicit formula-writing request beats the aggregate it mentions;
+* a future-phase intent (lookup/chart/pivot) is recognised and tagged, so the
+  planner can reject it with a structured error instead of silently
+  substituting a Phase 1 operation;
+* an aggregate, a row filter and a sort are composable in Phase 1, so their
+  co-occurrence is not reported as intent ambiguity.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from typing import Final
+
+from excel_assistant.config import AppConfig, ConfidenceConfig, load_config
+from excel_assistant.nlu.conditions import ConditionParseResult, parse_conditions
+from excel_assistant.nlu.entities import EntityExtraction, extract_entities
+from excel_assistant.nlu.negation import NegationAnalysis, detect_negation
+from excel_assistant.nlu.preprocessing import PreprocessedQuery, preprocess_query
+from excel_assistant.schemas.nlu import (
+    AggregateFunction,
+    Intent,
+    NLULayer,
+    NLUResult,
+)
+
+
+@dataclass(frozen=True)
+class IntentRule:
+    """One inspectable pattern that votes for an intent."""
+
+    rule_id: str
+    intent: Intent
+    pattern: re.Pattern[str]
+    confidence: float
+    aggregate_function: AggregateFunction | None = None
+    reason: str = ""
+    avoid: re.Pattern[str] | None = None
+
+
+def _rule(
+    rule_id: str,
+    intent: Intent,
+    pattern: str,
+    confidence: float,
+    *,
+    aggregate_function: AggregateFunction | None = None,
+    reason: str = "",
+    avoid: str | None = None,
+) -> IntentRule:
+    return IntentRule(
+        rule_id=rule_id,
+        intent=intent,
+        pattern=re.compile(pattern, re.IGNORECASE),
+        confidence=confidence,
+        aggregate_function=aggregate_function,
+        reason=reason,
+        avoid=re.compile(avoid, re.IGNORECASE) if avoid else None,
+    )
+
+
+INTENT_RULES: Final[tuple[IntentRule, ...]] = (
+    # ---------------------------------------------------------------- schema
+    _rule(
+        "schema-columns",
+        Intent.SCHEMA_QUERY,
+        r"\b(?:what|which)\s+(?:columns?|fields?|headers?)\b",
+        0.97,
+        reason="asks which columns/fields exist",
+    ),
+    _rule(
+        "schema-list",
+        Intent.SCHEMA_QUERY,
+        r"\b(?:list|show|display|tell\s+me|give\s+me)\s+(?:all\s+)?(?:the\s+)?"
+        r"(?:columns?|fields?|headers?|sheets?|worksheets?|sheet\s+names?|"
+        r"worksheet\s+names?)\b",
+        0.96,
+        reason="asks to list schema elements",
+    ),
+    _rule(
+        "schema-structure",
+        Intent.SCHEMA_QUERY,
+        r"\b(?:schema|structure|layout)\b",
+        0.9,
+        reason="asks for workbook structure",
+    ),
+    _rule(
+        "schema-count",
+        Intent.SCHEMA_QUERY,
+        r"\bhow\s+many\s+(?:rows?|columns?|sheets?|worksheets?)\b",
+        0.96,
+        reason="asks for a structural count",
+    ),
+    # ------------------------------------------------------------- aggregate
+    _rule(
+        "aggregate-sum",
+        Intent.AGGREGATE,
+        r"\b(?:sum|total|add\s+up|sum\s+up)\b",
+        0.97,
+        aggregate_function=AggregateFunction.SUM,
+        reason="sum/total cue",
+    ),
+    _rule(
+        "aggregate-average",
+        Intent.AGGREGATE,
+        r"\b(?:average|mean|avg)\b",
+        0.97,
+        aggregate_function=AggregateFunction.AVERAGE,
+        reason="average/mean cue",
+    ),
+    _rule(
+        "aggregate-count",
+        Intent.AGGREGATE,
+        r"\b(?:count|number\s+of|how\s+many)\b",
+        0.94,
+        aggregate_function=AggregateFunction.COUNT,
+        reason="count cue",
+    ),
+    _rule(
+        "aggregate-min",
+        Intent.AGGREGATE,
+        r"(?<!at\s)\b(?:minimum|min|lowest|smallest|least)\b",
+        0.92,
+        aggregate_function=AggregateFunction.MIN,
+        reason="minimum cue",
+    ),
+    _rule(
+        "aggregate-max",
+        Intent.AGGREGATE,
+        r"\b(?:maximum|max|highest|largest|greatest)\b",
+        0.92,
+        aggregate_function=AggregateFunction.MAX,
+        reason="maximum cue",
+    ),
+    # ------------------------------------------------------------------ sort
+    _rule(
+        "sort-by",
+        Intent.SORT_ROWS,
+        r"\b(?:sort(?:ed)?|order(?:ed)?|arrange(?:d)?|rank(?:ed)?)\s+"
+        r"(?:the\s+)?(?:rows?|records?|data|table|results?|employees?|items?|"
+        r"customers?|products?)?\s*(?:by|on)\b",
+        0.97,
+        reason="explicit sort/order cue",
+    ),
+    _rule(
+        "sort-limit",
+        Intent.SORT_ROWS,
+        r"\b(?:top|bottom|first|last)\s+\d+\b",
+        0.94,
+        reason="row limit cue",
+    ),
+    _rule(
+        "sort-superlative-row",
+        Intent.SORT_ROWS,
+        r"\b(?:employees?|rows?|records?|customers?|products?|items?|people|"
+        r"persons?|entries?)\b.*?\b(?:with|having|by)\b.*?"
+        r"\b(?:highest|lowest|largest|smallest|greatest|maximum|minimum)\b",
+        0.95,
+        reason="selects a row by a superlative",
+    ),
+    _rule(
+        "sort-direction",
+        Intent.SORT_ROWS,
+        r"\b(?:ascending|descending|asc|desc)\b",
+        0.85,
+        reason="direction cue",
+    ),
+    # ---------------------------------------------------------------- filter
+    _rule(
+        "filter-where",
+        Intent.FILTER_ROWS,
+        r"\b(?:where|having|whose)\b",
+        0.9,
+        reason="explicit filter clause",
+    ),
+    _rule(
+        "filter-verb",
+        Intent.FILTER_ROWS,
+        r"\b(?:filter|show|list|display|find|get|select|return|give\s+me|fetch)\b",
+        0.8,
+        reason="row-listing verb",
+    ),
+    _rule(
+        "filter-exclusion",
+        Intent.FILTER_ROWS,
+        r"\b(?:excluding|except(?:\s+for)?|without|other\s+than|apart\s+from|"
+        r"aside\s+from|neither)\b",
+        0.88,
+        reason="exclusion cue",
+    ),
+    _rule(
+        "filter-comparison",
+        Intent.FILTER_ROWS,
+        r"\b(?:greater\s+than|less\s+than|more\s+than|fewer\s+than|"
+        r"over|under|above|below|between|not\s+in|excluding)\b",
+        0.84,
+        reason="comparison cue",
+    ),
+    _rule(
+        "filter-aggregate-comparison",
+        Intent.FILTER_ROWS,
+        r"\b(?:more|greater|higher|less|fewer|lower)\s+than\s+(?:the\s+)?"
+        r"(?:average|mean|total|sum|minimum|min|maximum|max)\b"
+        r"|\b(?:above|below|over|under)\s+(?:the\s+)?"
+        r"(?:average|mean|total)\b",
+        0.98,
+        reason="compares rows against an aggregate value",
+    ),
+    _rule(
+        "filter-threshold",
+        Intent.FILTER_ROWS,
+        r"\b\d+(?:\.\d+)?\s*(?:k|m|b|thousand|million|billion)?\s+"
+        r"(?:or|and)\s+(?:more|less|greater|fewer)\b",
+        0.82,
+        reason="threshold comparison",
+    ),
+    _rule(
+        "filter-missing-value",
+        Intent.FILTER_ROWS,
+        r"\b(?:with|having|have|has|had)\s+no\s+[a-z]"
+        r"|\b(?:employees?|rows?|records?|customers?|products?|items?|people|"
+        r"staff|entries?)\s+without\s+(?:a\s+|an\s+)?[a-z]",
+        0.86,
+        reason="missing-value predicate",
+    ),
+    _rule(
+        "filter-restrictive",
+        Intent.FILTER_ROWS,
+        r"\b(?:who|that|which)\s+(?:is|are|was|were)\s+"
+        r"(?:not\s+)?(?:in|one\s+of)\b",
+        0.86,
+        reason="restrictive membership clause",
+    ),
+    # --------------------------------------------------------------- formula
+    _rule(
+        "formula-write",
+        Intent.FORMULA_WRITE,
+        r"\b(?:write|add|insert|create|put|place|enter|generate)\b.*?\bformula\b",
+        0.98,
+        reason="explicit formula-writing request",
+    ),
+    _rule(
+        "formula-mention",
+        Intent.FORMULA_WRITE,
+        r"\bformula\b.*?\b(?:in|into|for|on)\b",
+        0.93,
+        reason="formula placement cue",
+    ),
+    _rule(
+        "formula-function",
+        Intent.FORMULA_WRITE,
+        r"\b(?:sumifs?|countifs?|averageifs?|maxifs?|minifs?)\b",
+        0.95,
+        reason="named Excel aggregate function",
+    ),
+    # ---------------------------------------------------------------- lookup
+    _rule(
+        "lookup-function",
+        Intent.LOOKUP,
+        r"\b(?:vlookup|xlookup|index\s*[- ]?match)\b",
+        0.99,
+        reason="explicit lookup function",
+    ),
+    _rule(
+        "lookup-verb",
+        Intent.LOOKUP,
+        r"\b(?:look\s*up|lookup|match)\b.*?\b(?:in|from|against|another)\b"
+        r".*?\b(?:sheet|worksheet|table|column)\b",
+        0.9,
+        reason="cross-table lookup cue",
+    ),
+    # ----------------------------------------------------------------- chart
+    _rule(
+        "chart",
+        Intent.CREATE_CHART,
+        r"\b(?:chart|graph|plot|visuali[sz]e|visuali[sz]ation)\b",
+        0.97,
+        reason="chart/graph cue",
+    ),
+    # ----------------------------------------------------------------- pivot
+    _rule(
+        "pivot",
+        Intent.PIVOT_SUMMARY,
+        r"\bpivot(?:\s+table)?\b",
+        0.99,
+        reason="explicit pivot cue",
+    ),
+    _rule(
+        "summary-table",
+        Intent.PIVOT_SUMMARY,
+        r"\bsummary\s+table\b",
+        0.97,
+        reason="summary-table cue",
+    ),
+    _rule(
+        "group-by",
+        Intent.PIVOT_SUMMARY,
+        r"\bgroup\s+by\b",
+        0.97,
+        reason="group-by cue",
+    ),
+    _rule(
+        "aggregate-by",
+        Intent.PIVOT_SUMMARY,
+        r"\b(?:sum|total|average|mean|count|number\s+of|minimum|maximum|min|max)"
+        r"\b.*?\b(?:by|per)\b",
+        0.93,
+        reason="aggregate grouped by a field",
+        avoid=r"\b(?:sort(?:ed)?|order(?:ed)?|rank(?:ed)?)\b",
+    ),
+    _rule(
+        "aggregate-each",
+        Intent.PIVOT_SUMMARY,
+        r"\b(?:sum|total|average|mean|count|minimum|maximum)\b.*?\bfor\s+each\b",
+        0.93,
+        reason="aggregate for each field",
+    ),
+)
+
+_UNSUPPORTED_AGGREGATE: Final[re.Pattern[str]] = re.compile(
+    r"\b(?:median|mode|standard\s+deviation|std\s*dev|variance|percentile|"
+    r"quartile|geometric\s+mean)\b",
+    re.IGNORECASE,
+)
+
+_FUTURE_INTENTS: Final[frozenset[Intent]] = frozenset(
+    {Intent.LOOKUP, Intent.CREATE_CHART, Intent.PIVOT_SUMMARY}
+)
+
+
+@dataclass(frozen=True)
+class IntentCandidate:
+    """The best evidence for one intent."""
+
+    intent: Intent
+    confidence: float
+    rule_ids: tuple[str, ...] = ()
+    aggregate_function: AggregateFunction | None = None
+    reasons: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class IntentDecision:
+    """Intent, candidates and ambiguity evidence before confidence gating."""
+
+    intent: Intent
+    aggregate_function: AggregateFunction | None
+    candidates: tuple[IntentCandidate, ...]
+    matched_rule_ids: tuple[str, ...]
+    ambiguities: tuple[str, ...] = ()
+    warnings: tuple[str, ...] = ()
+
+    @property
+    def confidence(self) -> float:
+        for candidate in self.candidates:
+            if candidate.intent is self.intent:
+                return candidate.confidence
+        return 0.0
+
+    @property
+    def intent_top_two_gap(self) -> float | None:
+        if len(self.candidates) < 2:
+            return None
+        return abs(self.candidates[0].confidence - self.candidates[1].confidence)
+
+
+@dataclass(frozen=True)
+class RuleInterpretation:
+    """Complete rules-layer interpretation of one query."""
+
+    result: NLUResult
+    candidates: tuple[IntentCandidate, ...]
+    matched_rule_ids: tuple[str, ...]
+    ambiguities: tuple[str, ...] = ()
+    warnings: tuple[str, ...] = ()
+
+    @property
+    def intent_confidence(self) -> float:
+        for candidate in self.candidates:
+            if candidate.intent is self.result.intent:
+                return candidate.confidence
+        return 0.0
+
+    @property
+    def intent_top_two_gap(self) -> float | None:
+        if len(self.candidates) < 2:
+            return None
+        return abs(self.candidates[0].confidence - self.candidates[1].confidence)
+
+
+def _dedupe(values: list[str]) -> tuple[str, ...]:
+    seen: set[str] = set()
+    output: list[str] = []
+    for value in values:
+        if value in seen:
+            continue
+        seen.add(value)
+        output.append(value)
+    return tuple(output)
+
+
+def _collect_candidates(
+    preprocessed: PreprocessedQuery,
+) -> tuple[IntentCandidate, ...]:
+    by_intent: dict[Intent, list[IntentRule]] = {}
+    for rule in INTENT_RULES:
+        if rule.pattern.search(preprocessed.normalized) is None:
+            continue
+        if rule.avoid is not None and rule.avoid.search(preprocessed.normalized):
+            continue
+        by_intent.setdefault(rule.intent, []).append(rule)
+
+    candidates: list[IntentCandidate] = []
+    for intent, rules in by_intent.items():
+        ordered = sorted(rules, key=lambda item: item.confidence, reverse=True)
+        best = ordered[0]
+        candidates.append(
+            IntentCandidate(
+                intent=intent,
+                confidence=best.confidence,
+                rule_ids=tuple(rule.rule_id for rule in ordered),
+                aggregate_function=best.aggregate_function,
+                reasons=tuple(rule.reason for rule in ordered if rule.reason),
+            )
+        )
+    return tuple(sorted(candidates, key=lambda item: (-item.confidence, item.intent.value)))
+
+
+def _best_aggregate(
+    candidates: tuple[IntentCandidate, ...],
+) -> tuple[AggregateFunction | None, tuple[str, ...]]:
+    aggregate_candidates = [
+        candidate
+        for candidate in candidates
+        if candidate.aggregate_function is not None
+        and candidate.intent is Intent.AGGREGATE
+    ]
+    if not aggregate_candidates:
+        return None, ()
+    functions = {candidate.aggregate_function for candidate in aggregate_candidates}
+    warnings: list[str] = []
+    if len(functions) > 1:
+        warnings.append(
+            "multiple-aggregate-functions: more than one aggregate was "
+            "requested; the highest-confidence function was selected and "
+            "clarification may be required."
+        )
+    return aggregate_candidates[0].aggregate_function, tuple(warnings)
+
+
+def _incompatible(
+    winner: Intent,
+    other: Intent,
+) -> bool:
+    if winner is other:
+        return False
+    if winner is Intent.UNKNOWN or other is Intent.UNKNOWN:
+        return False
+    if winner in (Intent.LOOKUP, Intent.CREATE_CHART, Intent.PIVOT_SUMMARY) and (
+        other in (Intent.LOOKUP, Intent.CREATE_CHART, Intent.PIVOT_SUMMARY)
+    ):
+        return True
+    if winner is Intent.SCHEMA_QUERY and other in {
+        Intent.AGGREGATE,
+        Intent.FILTER_ROWS,
+        Intent.SORT_ROWS,
+    }:
+        return True
+    if other is Intent.SCHEMA_QUERY and winner in {
+        Intent.AGGREGATE,
+        Intent.FILTER_ROWS,
+        Intent.SORT_ROWS,
+    }:
+        return True
+    # Aggregate, filter and sort are composable in Phase 1.
+    return False
+
+
+def classify_intent(
+    preprocessed: PreprocessedQuery,
+    *,
+    conditions: ConditionParseResult,
+    negation: NegationAnalysis,
+    config: ConfidenceConfig | None = None,
+) -> IntentDecision:
+    """Choose the winning intent and preserve the alternatives."""
+
+    confidence_config = config or ConfidenceConfig()
+    unsupported = _UNSUPPORTED_AGGREGATE.search(preprocessed.normalized)
+    candidates = _collect_candidates(preprocessed)
+
+    if unsupported is not None:
+        function = unsupported.group(0)
+        warning = (
+            f"unsupported-aggregate: '{function}' is not an approved Phase 1 "
+            "aggregate and will not be mapped to another function."
+        )
+        unknown = IntentCandidate(
+            intent=Intent.UNKNOWN,
+            confidence=0.95,
+            rule_ids=("unsupported-aggregate",),
+            reasons=(warning,),
+        )
+        return IntentDecision(
+            intent=Intent.UNKNOWN,
+            aggregate_function=None,
+            candidates=(unknown,),
+            matched_rule_ids=("unsupported-aggregate",),
+            warnings=(warning,),
+        )
+
+    candidate_by_intent = {candidate.intent: candidate for candidate in candidates}
+
+    winner: Intent = Intent.UNKNOWN
+    warnings: list[str] = []
+
+    formula = candidate_by_intent.get(Intent.FORMULA_WRITE)
+    future_candidates = [
+        candidate
+        for candidate in candidates
+        if candidate.intent in _FUTURE_INTENTS
+    ]
+    schema = candidate_by_intent.get(Intent.SCHEMA_QUERY)
+
+    if formula is not None and formula.confidence >= 0.95:
+        winner = Intent.FORMULA_WRITE
+    elif future_candidates:
+        winner = future_candidates[0].intent
+    elif formula is not None:
+        winner = Intent.FORMULA_WRITE
+    elif schema is not None:
+        winner = Intent.SCHEMA_QUERY
+    else:
+        phase_one = [
+            candidate
+            for candidate in candidates
+            if candidate.intent in (Intent.AGGREGATE, Intent.SORT_ROWS, Intent.FILTER_ROWS)
+        ]
+        if phase_one:
+            priority = {
+                Intent.AGGREGATE: 2,
+                Intent.SORT_ROWS: 1,
+                Intent.FILTER_ROWS: 0,
+            }
+            phase_one.sort(
+                key=lambda item: (-item.confidence, -priority[item.intent])
+            )
+            winner = phase_one[0].intent
+
+    if winner is Intent.UNKNOWN:
+        if conditions.has_conditions or conditions.value_entities:
+            winner = Intent.FILTER_ROWS
+            candidates = tuple(
+                sorted(
+                    candidates
+                    + (
+                        IntentCandidate(
+                            intent=Intent.FILTER_ROWS,
+                            confidence=0.9,
+                            rule_ids=("condition-evidence",),
+                            reasons=("filter conditions were detected",),
+                        ),
+                    ),
+                    key=lambda item: (-item.confidence, item.intent.value),
+                )
+            )
+        else:
+            warning = "intent-not-recognized: no supported intent rule matched."
+            warnings.append(warning)
+            candidates = (
+                IntentCandidate(
+                    intent=Intent.UNKNOWN,
+                    confidence=0.3,
+                    rule_ids=("no-match",),
+                    reasons=(warning,),
+                ),
+            )
+
+    aggregate_function: AggregateFunction | None = None
+    aggregate_warnings: tuple[str, ...] = ()
+    if winner in (Intent.AGGREGATE, Intent.PIVOT_SUMMARY, Intent.FORMULA_WRITE):
+        aggregate_function, aggregate_warnings = _best_aggregate(candidates)
+        warnings.extend(aggregate_warnings)
+
+    ambiguities: list[str] = []
+    for candidate in candidates:
+        if candidate.intent is winner:
+            continue
+        if _incompatible(winner, candidate.intent):
+            gap = abs(
+                candidate_by_intent.get(winner, IntentCandidate(winner, 0.0)).confidence
+                - candidate.confidence
+            )
+            if gap < confidence_config.ambiguity_gap:
+                ambiguities.append(
+                    "intent-ambiguity: "
+                    f"'{winner.value}' and '{candidate.intent.value}' are both "
+                    f"plausible (gap {gap:.2f})."
+                )
+                break
+
+    if negation.operation_negated:
+        warnings.append(
+            "operation-negated: the user negated the requested operation; it "
+            "must not be executed without explicit confirmation."
+        )
+
+    return IntentDecision(
+        intent=winner,
+        aggregate_function=aggregate_function,
+        candidates=candidates,
+        matched_rule_ids=tuple(
+            rule_id for candidate in candidates for rule_id in candidate.rule_ids
+        ),
+        ambiguities=_dedupe(ambiguities),
+        warnings=_dedupe(warnings),
+    )
+
+
+class RuleEngine:
+    """Rules-only NLU front end."""
+
+    def __init__(self, config: AppConfig | None = None) -> None:
+        self._config = config or load_config()
+
+    @property
+    def config(self) -> AppConfig:
+        return self._config
+
+    def interpret(self, query: str) -> RuleInterpretation:
+        preprocessed = preprocess_query(query)
+        negation = detect_negation(preprocessed)
+        conditions = parse_conditions(preprocessed, negation=negation)
+        decision = classify_intent(
+            preprocessed,
+            conditions=conditions,
+            negation=negation,
+            config=self._config.confidence,
+        )
+        entity_extraction = extract_entities(
+            preprocessed,
+            intent=decision.intent,
+            aggregate_function=decision.aggregate_function,
+            negation=negation,
+            conditions=conditions,
+        )
+
+        warnings: list[str] = []
+        warnings.extend(conditions.warnings)
+        warnings.extend(decision.warnings)
+        warnings.extend(decision.ambiguities)
+        warnings.extend(entity_extraction.warnings)
+
+        # A schema question describes the workbook; it does not filter rows.
+        # Suppress condition evidence that the generic clause parser may have
+        # found in phrases such as "which columns are in the sheet".
+        is_schema = decision.intent is Intent.SCHEMA_QUERY
+        result = NLUResult(
+            raw_query=preprocessed.raw,
+            preprocessed_query=preprocessed.normalized,
+            intent=decision.intent,
+            aggregate_function=decision.aggregate_function,
+            entities=entity_extraction.entities,
+            conditions=() if is_schema else conditions.conditions,
+            condition_group=None if is_schema else conditions.condition_group,
+            sorts=() if is_schema else entity_extraction.sorts,
+            modifiers=entity_extraction.modifiers,
+            layer=NLULayer.RULES,
+            warnings=_dedupe(warnings),
+        )
+        return RuleInterpretation(
+            result=result,
+            candidates=decision.candidates,
+            matched_rule_ids=decision.matched_rule_ids,
+            ambiguities=decision.ambiguities,
+            warnings=_dedupe(warnings),
+        )
+
+
+def interpret_query(
+    query: str,
+    *,
+    config: AppConfig | None = None,
+) -> RuleInterpretation:
+    """Convenience wrapper around :class:`RuleEngine`."""
+
+    return RuleEngine(config=config).interpret(query)

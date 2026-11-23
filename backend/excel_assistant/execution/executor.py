@@ -1,0 +1,481 @@
+"""Validated-plan-only Step 7 execution orchestration.
+
+Every public entry point in this module admits only a
+:class:`~excel_assistant.schemas.planning.ValidatedPlan` issued by
+``validate_plan()`` (or a ``PLANNED`` planning outcome). There is no natural
+language input, no raw-plan coercion and no execution facade.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Mapping
+
+from excel_assistant.config import AppConfig
+from excel_assistant.enums import WritePolicy
+from excel_assistant.errors import (
+    ExcelAssistantError,
+    ExecutionError,
+    StaleWorkbookError,
+)
+from excel_assistant.execution.evaluator import evaluate_plan
+from excel_assistant.execution.preflight import (
+    scan_fidelity,
+    scan_source_integrity,
+)
+from excel_assistant.execution.writer import resolve_output_path, write_execution_result
+from excel_assistant.formula.functions import FunctionRegistry
+from excel_assistant.formula.generator import generate_formula, lint_formula
+from excel_assistant.schemas.execution import (
+    AuditEntry,
+    ExecutionResult,
+    ExecutionStatus,
+    FidelityReport,
+    FormulaSpec,
+    IndependentValue,
+    SourceIntegrityReport,
+    Tolerance,
+    ValidationReport,
+)
+from excel_assistant.schemas.planning import (
+    PlanningOutcome,
+    ValidatedPlan,
+    require_validation_issued_plan,
+    require_validated_plan,
+    validated_plan_from_outcome,
+)
+from excel_assistant.schemas.plan import canonical_digest
+from excel_assistant.schemas.workbook import WorkbookSchema
+from excel_assistant.workbook.source import WorkbookSource, open_workbook_source
+
+
+@dataclass(frozen=True)
+class ExecutionPreflight:
+    """Read-only preflight reports attached to a validated plan."""
+
+    fidelity: FidelityReport
+    source_integrity: SourceIntegrityReport
+    warnings: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class ExecutionBundle:
+    """The immutable result plus its detailed Step 7 reports."""
+
+    result: ExecutionResult
+    validation: ValidationReport | None
+    fidelity: FidelityReport
+    source_integrity: SourceIntegrityReport
+
+
+def _assert_plan_context_matches(
+    validated: ValidatedPlan,
+    source: WorkbookSource,
+    schema: WorkbookSchema,
+    config: AppConfig,
+) -> None:
+    """Reject a plan whose config/schema/workbook context has drifted."""
+
+    config_fingerprint = canonical_digest(
+        config.model_dump(mode="json", exclude={"paths"})
+    )
+    schema_fingerprint = canonical_digest(
+        schema.model_dump(mode="json", exclude={"path", "created_at"})
+    )
+    expected_hash = validated.workbook_hash or schema.workbook_hash
+    if not expected_hash:
+        raise StaleWorkbookError(
+            "execution requires a workbook hash; the plan and schema have none",
+            details={
+                "plan_id": validated.plan_id,
+                "source_path": str(source.path),
+                "mismatches": {
+                    "workbook_hash": {
+                        "expected": "a non-empty workbook hash",
+                        "actual": None,
+                    }
+                },
+            },
+        )
+    expected_id = f"wb_{expected_hash[:32]}"
+
+    mismatches: dict[str, object] = {}
+    if validated.config_fingerprint != config_fingerprint:
+        mismatches["config_fingerprint"] = {
+            "expected": validated.config_fingerprint,
+            "actual": config_fingerprint,
+        }
+    if validated.schema_fingerprint != schema_fingerprint:
+        mismatches["schema_fingerprint"] = {
+            "expected": validated.schema_fingerprint,
+            "actual": schema_fingerprint,
+        }
+    if expected_hash and source.sha256 != expected_hash:
+        mismatches["workbook_hash"] = {
+            "expected": expected_hash,
+            "actual": source.sha256,
+        }
+    if expected_id and source.workbook_id != expected_id:
+        mismatches["workbook_id"] = {
+            "expected": expected_id,
+            "actual": source.workbook_id,
+        }
+    if schema.workbook_hash and source.sha256 != schema.workbook_hash:
+        mismatches["schema_workbook_hash"] = {
+            "expected": schema.workbook_hash,
+            "actual": source.sha256,
+        }
+
+    if mismatches:
+        raise StaleWorkbookError(
+            "plan context does not match the workbook, schema or config supplied "
+            "for execution",
+            details={
+                "plan_id": validated.plan_id,
+                "source_path": str(source.path),
+                "mismatches": mismatches,
+            },
+        )
+
+
+def preflight_validated_plan(
+    plan: ValidatedPlan,
+    source: WorkbookSource,
+    config: AppConfig,
+) -> ExecutionPreflight:
+    """Scan workbook fidelity and source-formula integrity before any write."""
+
+    require_validated_plan(plan)
+    require_validation_issued_plan(plan)
+    fidelity = scan_fidelity(source.path)
+    integrity = scan_source_integrity(source)
+    warnings: list[str] = []
+    for finding in fidelity.findings:
+        parts = ",".join(finding.parts[:3])
+        warnings.append(f"fidelity-risk:{finding.risk.value}:{parts}")
+    if integrity.has_uncached:
+        warnings.append(
+            f"source-integrity:{len(integrity.uncached_formula_cells)} uncached "
+            "formula cells; values are unknown, never zero"
+        )
+    return ExecutionPreflight(
+        fidelity=fidelity,
+        source_integrity=integrity,
+        warnings=tuple(dict.fromkeys(warnings)),
+    )
+
+
+def execute_validated_plan_detailed(
+    plan: ValidatedPlan,
+    source: WorkbookSource,
+    schema: WorkbookSchema,
+    config: AppConfig,
+    *,
+    policy: WritePolicy | None = None,
+    registry: FunctionRegistry | None = None,
+    reference_values: Mapping[str, object] | None = None,
+    expected_value: IndependentValue | float | int | None = None,
+) -> ExecutionBundle:
+    """Execute a validated plan and return the result with its reports.
+
+    Failures in formula generation, evaluation, validation or writing are
+    reported as a typed :class:`ExecutionResult` with ``FAILED`` status. The
+    validated-plan admission error is intentionally not swallowed: raw plans
+    always raise :class:`PlanningError` before any execution work begins.
+    """
+
+    require_validated_plan(plan)
+    validated = require_validation_issued_plan(plan)
+    chosen = policy or config.write.default_policy
+    fidelity = FidelityReport(path=str(source.path))
+    integrity = SourceIntegrityReport(path=str(source.path))
+    validation: ValidationReport | None = None
+    warnings: tuple[str, ...] = ()
+
+    try:
+        _assert_plan_context_matches(validated, source, schema, config)
+        output_path = resolve_output_path(source.path, config, policy=chosen)
+        preflight = preflight_validated_plan(validated, source, config)
+        fidelity = preflight.fidelity
+        integrity = preflight.source_integrity
+        warnings = preflight.warnings
+
+        evaluation = evaluate_plan(validated, source, schema, config)
+        warnings = _merge(warnings, evaluation.warnings)
+
+        refs = dict(reference_values or {})
+        for node_id, node_value in evaluation.node_values.items():
+            refs.setdefault(node_id, _scalar_value(node_value))
+
+        formula = generate_formula(
+            validated,
+            schema,
+            config,
+            registry=registry,
+            reference_values=refs,
+        )
+        validation = build_validation_report(
+            formula,
+            evaluation.value,
+            config,
+            registry=registry,
+            expected_value=expected_value,
+        )
+        if validation is not None:
+            warnings = _merge(warnings, validation.notes)
+            if not validation.passed:
+                raise ExecutionError(
+                    "formula validation did not pass",
+                    details={"notes": list(validation.notes)},
+                )
+
+        audit = AuditEntry(
+            query=validated.query,
+            plan_id=validated.plan_id,
+            ast_hash=validated.plan_hash,
+            source_path=str(source.path),
+            workbook_hash=source.sha256,
+            output_path=str(output_path),
+            write_policy=chosen,
+            formula=formula.formula if formula is not None else None,
+            independent_value=evaluation.value,
+            warnings=warnings,
+        )
+        written = write_execution_result(
+            source.path,
+            audit,
+            config=config,
+            policy=chosen,
+            formula=formula,
+            value=evaluation.value,
+            output_path=output_path,
+            expected_workbook_hash=source.sha256,
+            expected_workbook_id=source.workbook_id,
+        )
+        warnings = _merge(warnings, written.warnings)
+
+        result = ExecutionResult(
+            status=ExecutionStatus.OK,
+            message=_success_message(formula, evaluation.value),
+            formula=formula,
+            value=evaluation.value,
+            output_path=str(written.output_path),
+            write_policy=chosen,
+            audit=audit,
+            warnings=warnings,
+        )
+        return ExecutionBundle(
+            result=result,
+            validation=validation,
+            fidelity=fidelity,
+            source_integrity=integrity,
+        )
+    except ExcelAssistantError as exc:
+        code = exc.to_dict()["code"]
+        errors = [f"{code}: {exc.message}"]
+        notes = exc.details.get("notes")
+        if isinstance(notes, (list, tuple)):
+            errors.extend(str(note) for note in notes)
+        failed = ExecutionResult(
+            status=ExecutionStatus.FAILED,
+            message=exc.message,
+            write_policy=chosen,
+            warnings=warnings,
+            errors=tuple(errors),
+        )
+        return ExecutionBundle(
+            result=failed,
+            validation=validation,
+            fidelity=fidelity,
+            source_integrity=integrity,
+        )
+
+
+def execute_validated_plan(
+    plan: ValidatedPlan,
+    source: WorkbookSource,
+    schema: WorkbookSchema,
+    config: AppConfig,
+    *,
+    policy: WritePolicy | None = None,
+    registry: FunctionRegistry | None = None,
+    reference_values: Mapping[str, object] | None = None,
+    expected_value: IndependentValue | float | int | None = None,
+) -> ExecutionResult:
+    """Execute a validated plan and return the immutable result contract."""
+
+    require_validated_plan(plan)
+    validated = require_validation_issued_plan(plan)
+    return execute_validated_plan_detailed(
+        validated,
+        source,
+        schema,
+        config,
+        policy=policy,
+        registry=registry,
+        reference_values=reference_values,
+        expected_value=expected_value,
+    ).result
+
+
+def execute_planned_outcome(
+    outcome: PlanningOutcome,
+    source: WorkbookSource,
+    schema: WorkbookSchema,
+    config: AppConfig,
+    *,
+    policy: WritePolicy | None = None,
+    registry: FunctionRegistry | None = None,
+) -> ExecutionResult:
+    """Execute only a ``PLANNED`` outcome through the validated token."""
+
+    validated = validated_plan_from_outcome(outcome)
+    require_validation_issued_plan(validated)
+    return execute_validated_plan(
+        validated,
+        source,
+        schema,
+        config,
+        policy=policy,
+        registry=registry,
+    )
+
+
+def execute_validated_plan_from_path(
+    plan: ValidatedPlan,
+    path: str | Path,
+    schema: WorkbookSchema,
+    config: AppConfig,
+    *,
+    policy: WritePolicy | None = None,
+    registry: FunctionRegistry | None = None,
+) -> ExecutionResult:
+    """Open a workbook safely, execute a validated plan and close both views."""
+
+    require_validated_plan(plan)
+    validated = require_validation_issued_plan(plan)
+    with open_workbook_source(path) as source:
+        return execute_validated_plan(
+            validated,
+            source,
+            schema,
+            config,
+            policy=policy,
+            registry=registry,
+        )
+
+
+def build_validation_report(
+    formula: FormulaSpec | None,
+    value: IndependentValue,
+    config: AppConfig,
+    *,
+    registry: FunctionRegistry | None = None,
+    expected_value: IndependentValue | float | int | None = None,
+) -> ValidationReport | None:
+    """Lint a generated formula and pair it with its independent value."""
+
+    if formula is None:
+        return None
+    functions = lint_formula(formula.formula, config, registry=registry)
+    notes: list[str] = [
+        "recalculation is pending; no Excel-side result was used for validation"
+    ]
+    passed = True
+    tolerance = Tolerance(
+        rtol=config.validation.numeric_rtol,
+        atol=config.validation.numeric_atol,
+    )
+
+    if value.error is not None:
+        passed = False
+        notes.append(f"independent computation returned {value.error}")
+    elif value.is_nan:
+        notes.append("independent computation is NaN; no numeric comparison possible")
+    else:
+        notes.append(
+            f"numeric tolerance rtol={tolerance.rtol:g}, atol={tolerance.atol:g}"
+        )
+
+    if expected_value is not None:
+        passed = _compare_expected(value, expected_value, tolerance, notes) and passed
+
+    return ValidationReport(
+        formula_valid=True,
+        passed=passed,
+        functions_checked=functions,
+        independent_value=value,
+        tolerance=tolerance,
+        notes=tuple(dict.fromkeys(notes)),
+    )
+
+
+def _compare_expected(
+    actual: IndependentValue,
+    expected: IndependentValue | float | int,
+    tolerance: Tolerance,
+    notes: list[str],
+) -> bool:
+    expected_value = expected.value if isinstance(expected, IndependentValue) else expected
+    if isinstance(expected, IndependentValue):
+        if expected.error is not None or expected.is_nan:
+            notes.append("expected value is not a finite number; comparison skipped")
+            return True
+    if actual.value is None or isinstance(actual.value, bool):
+        notes.append("independent value is not numeric; comparison skipped")
+        return True
+    if isinstance(expected_value, bool) or not isinstance(expected_value, (int, float)):
+        notes.append("expected value is not numeric; comparison skipped")
+        return True
+    if not math.isfinite(float(actual.value)) or not math.isfinite(float(expected_value)):
+        notes.append("non-finite value; comparison skipped")
+        return True
+    if math.isclose(
+        float(actual.value),
+        float(expected_value),
+        rel_tol=tolerance.rtol,
+        abs_tol=tolerance.atol,
+    ):
+        notes.append("independent value matches the supplied expected value")
+        return True
+    notes.append("independent value differs from the supplied expected value")
+    return False
+
+
+def _scalar_value(value: IndependentValue) -> object:
+    if value.error is not None or value.is_nan:
+        return None
+    return value.value
+
+
+def _success_message(formula: FormulaSpec | None, value: IndependentValue) -> str:
+    if value.error is not None:
+        return f"Execution completed with independent error {value.error}"
+    if value.is_nan:
+        return "Execution completed with an undefined independent value"
+    if formula is None:
+        return f"Execution completed with independent value {value.value}"
+    return f"Formula written; independent value {value.value} (Excel recalculation pending)"
+
+
+def _merge(*groups: tuple[str, ...]) -> tuple[str, ...]:
+    merged: list[str] = []
+    for group in groups:
+        for item in group:
+            if item not in merged:
+                merged.append(item)
+    return tuple(merged)
+
+
+__all__ = [
+    "ExecutionBundle",
+    "ExecutionPreflight",
+    "build_validation_report",
+    "execute_planned_outcome",
+    "execute_validated_plan",
+    "execute_validated_plan_detailed",
+    "execute_validated_plan_from_path",
+    "preflight_validated_plan",
+]

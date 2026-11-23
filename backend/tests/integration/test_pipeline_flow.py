@@ -1,0 +1,239 @@
+"""End-to-end Step 8 pipeline tests using real stages and real workbooks."""
+
+from __future__ import annotations
+
+import hashlib
+from pathlib import Path
+from typing import Any
+
+import pytest
+from openpyxl import Workbook, load_workbook
+
+from excel_assistant.config import AppConfig, OrchestrationConfig
+from excel_assistant.pipeline import run_query
+from excel_assistant.schemas.api import ResponseStatus
+import excel_assistant.pipeline as pipeline
+
+pytestmark = pytest.mark.integration
+
+
+def _static_config(config: AppConfig) -> AppConfig:
+    """Disable optional semantic artefacts; rules resolve every query here."""
+
+    return config.model_copy(
+        update={"orchestration": OrchestrationConfig(semantic_enabled=False)}
+    )
+
+
+def _workbook(tmp_path: Path, name: str = "book.xlsx") -> Path:
+    path = tmp_path / name
+    workbook = Workbook()
+    worksheet = workbook.active
+    worksheet.title = "Employees"
+    worksheet.append(["salary", "region"])
+    worksheet.append([100, "West"])
+    worksheet.append([70, "East"])
+    worksheet.append([50, "West"])
+    workbook.save(path)
+    workbook.close()
+    return path
+
+
+def _sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _mutated_bytes(tmp_path: Path, path: Path) -> bytes:
+    modified = tmp_path / "modified.xlsx"
+    workbook = load_workbook(path)
+    workbook["Employees"]["C1"] = "note"
+    workbook["Employees"]["C2"] = "changed after planning"
+    workbook.save(modified)
+    workbook.close()
+    return modified.read_bytes()
+
+
+def test_run_query_produces_ok_envelope_and_validated_artifact(
+    tmp_path: Path, config: AppConfig
+) -> None:
+    source = _workbook(tmp_path)
+    source_hash = _sha256(source)
+
+    response = run_query(
+        "sum salary where region is West",
+        source,
+        config=_static_config(config),
+        session_id="e2e-1",
+    )
+
+    assert response.status is ResponseStatus.OK
+    assert response.session_id == "e2e-1"
+    assert response.data["intent"] == "aggregate"
+    assert response.data["workbook_hash"] == source_hash
+    assert response.data["plan_hash"] == response.data["execution"]["audit"]["ast_hash"]
+    assert response.data["execution"]["status"] == "ok"
+    assert response.data["validation"]["passed"] is True
+    assert response.data["fidelity"]["has_risks"] is False
+    assert response.data["source_integrity"]["has_uncached"] is False
+
+    execution = response.data["execution"]
+    assert "SUMIFS" in execution["formula"]["formula"]
+    assert execution["value"]["value"] == 150.0
+    assert execution["recalc_state"] == "pending"
+
+    output = Path(execution["output_path"])
+    assert output.exists()
+    assert _sha256(source) == source_hash
+
+    written = load_workbook(output)
+    try:
+        results = written[config.write.results_sheet_name]
+        assert results.cell(row=1, column=12).value == "workbook_hash"
+        assert results.cell(row=2, column=12).value == source_hash
+    finally:
+        written.close()
+
+
+def test_clarification_does_not_load_a_workbook_or_write(
+    tmp_path: Path, config: AppConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _workbook(tmp_path)
+    source_hash = _sha256(source)
+
+    def forbidden(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("clarification must not reach the workbook layer")
+
+    monkeypatch.setattr(pipeline, "load_workbook_schema", forbidden)
+
+    response = run_query(
+        "do not sum salary", source, config=_static_config(config)
+    )
+
+    assert response.status is ResponseStatus.CLARIFICATION_REQUIRED
+    assert response.quick_replies
+    assert "execution" not in response.data
+    assert _sha256(source) == source_hash
+    assert not (tmp_path / "book_assistant.xlsx").exists()
+
+
+def test_unsupported_intent_does_not_load_a_workbook(
+    tmp_path: Path, config: AppConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _workbook(tmp_path)
+
+    def forbidden(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("unsupported intent must not reach the workbook layer")
+
+    monkeypatch.setattr(pipeline, "load_workbook_schema", forbidden)
+
+    response = run_query(
+        "draw a chart of revenue", source, config=_static_config(config)
+    )
+
+    assert response.status is ResponseStatus.UNSUPPORTED
+    assert response.unsupported is not None
+    assert response.unsupported.required_phase == 3
+    assert "execution" not in response.data
+    assert not (tmp_path / "book_assistant.xlsx").exists()
+
+
+def test_planning_rejection_is_reported_without_execution(
+    tmp_path: Path, config: AppConfig
+) -> None:
+    source = _workbook(tmp_path)
+
+    response = run_query(
+        "write formula to sum salary", source, config=_static_config(config)
+    )
+
+    assert response.status is ResponseStatus.ERROR
+    assert response.error is not None
+    assert response.error.code == "planning_rejected"
+    assert response.data["plan_rejection"] == "missing-parameter"
+    assert "execution" not in response.data
+    assert not (tmp_path / "book_assistant.xlsx").exists()
+
+
+def test_typed_workbook_error_becomes_an_error_envelope(
+    tmp_path: Path, config: AppConfig
+) -> None:
+    response = run_query(
+        "sum salary", tmp_path / "missing.xlsx", config=_static_config(config)
+    )
+
+    assert response.status is ResponseStatus.ERROR
+    assert response.error is not None
+    assert response.error.code == "workbook_not_found"
+    assert response.data == {}
+
+
+def test_invalid_write_policy_is_a_typed_configuration_error(
+    tmp_path: Path, config: AppConfig
+) -> None:
+    source = _workbook(tmp_path)
+
+    response = run_query(
+        "sum salary",
+        source,
+        config=_static_config(config),
+        write_policy="sometimes",
+    )
+
+    assert response.status is ResponseStatus.ERROR
+    assert response.error is not None
+    assert response.error.code == "configuration_error"
+    assert response.error.details["write_policy"] == "sometimes"
+    assert not (tmp_path / "book_assistant.xlsx").exists()
+
+
+def test_source_mutation_after_planning_is_rejected_end_to_end(
+    tmp_path: Path, config: AppConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _workbook(tmp_path)
+    mutated = _mutated_bytes(tmp_path, source)
+    real_plan_operation = pipeline.plan_operation
+
+    def mutate_after_schema(*args: Any, **kwargs: Any) -> Any:
+        source.write_bytes(mutated)
+        return real_plan_operation(*args, **kwargs)
+
+    monkeypatch.setattr(pipeline, "plan_operation", mutate_after_schema)
+
+    response = run_query("sum salary", source, config=_static_config(config))
+
+    assert response.status is ResponseStatus.ERROR
+    assert response.error is not None
+    assert response.error.code == "execution_failed"
+    assert response.data["execution"]["status"] == "failed"
+    assert response.data["execution"]["errors"][0].startswith("stale_workbook:")
+    assert not (tmp_path / "book_assistant.xlsx").exists()
+
+
+def test_query_is_interpreted_once_per_call_and_results_are_stable(
+    tmp_path: Path, config: AppConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _workbook(tmp_path)
+    real_orchestrate = pipeline.orchestrate_query
+    calls: list[str] = []
+
+    def counting(*args: Any, **kwargs: Any) -> Any:
+        calls.append(str(args[0]))
+        return real_orchestrate(*args, **kwargs)
+
+    monkeypatch.setattr(pipeline, "orchestrate_query", counting)
+    active_config = _static_config(config)
+
+    first = run_query("sum salary where region is West", source, config=active_config)
+    second = run_query("sum salary where region is West", source, config=active_config)
+
+    assert calls == [
+        "sum salary where region is West",
+        "sum salary where region is West",
+    ]
+    for key in ("plan_id", "plan_hash", "workbook_hash"):
+        assert first.data[key] == second.data[key]
+    assert (
+        first.data["execution"]["formula"]["formula"]
+        == second.data["execution"]["formula"]["formula"]
+    )
+    assert first.data["execution"]["value"] == second.data["execution"]["value"]

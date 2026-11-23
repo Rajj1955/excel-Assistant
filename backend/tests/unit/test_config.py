@@ -1,0 +1,76 @@
+"""Configuration and environment-override tests."""
+
+from __future__ import annotations
+
+import pytest
+from pydantic import ValidationError
+
+from excel_assistant.config import ConfidenceConfig, PhaseConfig, load_config
+from excel_assistant.enums import WritePolicy
+from excel_assistant.errors import ConfigurationError
+
+pytestmark = pytest.mark.unit
+
+
+def test_default_thresholds() -> None:
+    config = load_config()
+    assert config.confidence.intent_threshold == 0.80
+    assert config.confidence.intent_top_two_gap == 0.10
+    assert config.confidence.rule_short_circuit == 0.95
+    assert config.confidence.entity_threshold == 0.85
+    assert config.confidence.schema_validity_required is True
+    assert config.phase.current_phase == 1
+    assert config.write.default_policy is WritePolicy.COPY_ONLY
+    assert config.write.results_sheet_name == "Assistant Results"
+
+
+def test_paths_resolve_to_backend_data() -> None:
+    config = load_config()
+    assert config.paths.data_dir.name == "data"
+    assert config.paths.excel_functions_file.exists()
+    assert config.paths.models_dir.name == "models"
+    assert config.paths.reports_dir.name == "reports"
+
+
+def test_threshold_env_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("EXCEL_ASSISTANT_INTENT_THRESHOLD", "0.72")
+    monkeypatch.setenv("EXCEL_ASSISTANT_INTENT_GAP", "0.20")
+    monkeypatch.setenv("EXCEL_ASSISTANT_PHASE", "2")
+    monkeypatch.setenv("EXCEL_ASSISTANT_WRITE_POLICY", "in_place_with_backup")
+
+    config = load_config()
+    assert config.confidence.intent_threshold == pytest.approx(0.72)
+    assert config.confidence.intent_top_two_gap == pytest.approx(0.20)
+    assert config.phase.current_phase == 2
+    assert config.write.default_policy is WritePolicy.IN_PLACE_WITH_BACKUP
+
+
+def test_invalid_numeric_env_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("EXCEL_ASSISTANT_INTENT_THRESHOLD", "not-a-number")
+    with pytest.raises(ConfigurationError):
+        load_config()
+
+
+def test_invalid_enum_env_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("EXCEL_ASSISTANT_WRITE_POLICY", "banana")
+    with pytest.raises(ConfigurationError):
+        load_config()
+
+
+def test_short_circuit_must_not_be_below_intent_threshold() -> None:
+    with pytest.raises(ValidationError):
+        ConfidenceConfig(intent_threshold=0.99, rule_short_circuit=0.80)
+
+
+def test_phase_bounds() -> None:
+    with pytest.raises(ValidationError):
+        PhaseConfig(current_phase=0)
+    with pytest.raises(ValidationError):
+        PhaseConfig(current_phase=5)
+
+
+def test_aliases_are_present() -> None:
+    config = load_config()
+    assert config.aliases["amt"] == "amount"
+    assert config.aliases["qty"] == "quantity"
+    assert config.aliases["avg"] == "average"

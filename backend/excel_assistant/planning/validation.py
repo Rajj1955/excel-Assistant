@@ -1,0 +1,617 @@
+"""Independent validation gate for executable operation plans.
+
+Validation is deliberately destructive-free: it inspects a plan, never mutates
+it, and never substitutes a different field, operator, value or node. A failed
+check raises :class:`~excel_assistant.errors.PlanningError` with a stable
+``details['reason']``.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterator, Mapping, Sequence
+from datetime import datetime
+
+from pydantic import BaseModel
+
+from excel_assistant.config import AppConfig
+from excel_assistant.errors import UnsupportedOperationError
+from excel_assistant.planning.a1 import parse_a1_cell, parse_a1_range
+from excel_assistant.planning.errors import planning_error
+from excel_assistant.planning.types import (
+    check_literal,
+    check_operator,
+    comparable_column_type,
+    is_finite_number,
+    parse_iso_date_literal,
+)
+from excel_assistant.schemas.nlu import ComparisonOperator
+from excel_assistant.schemas.plan import (
+    NODE_PHASE,
+    AggregateNode,
+    Condition,
+    EmitKind,
+    EmitNode,
+    FieldRef,
+    FilterGroup,
+    FilterNode,
+    NodeKind,
+    OperationPlan,
+    ScanNode,
+    SortNode,
+    WriteContent,
+    WriteNode,
+    validate_phase,
+)
+from excel_assistant.schemas.planning import (
+    PlanRejectionReason,
+    ValidatedPlan,
+    _issue_validated_plan,
+)
+from excel_assistant.schemas.workbook import ColumnType, WorkbookSchema
+
+_SUPPORTED_SCHEMA_VERSIONS = frozenset({1})
+_UNSUPPORTED_NODE_KINDS = frozenset(
+    {NodeKind.LOOKUP, NodeKind.JOIN, NodeKind.CHART, NodeKind.PIVOT}
+)
+_ORDERED_OPERATORS = frozenset(
+    {
+        ComparisonOperator.GT,
+        ComparisonOperator.GTE,
+        ComparisonOperator.LT,
+        ComparisonOperator.LTE,
+    }
+)
+
+
+def _invalid(message: str, **details: object) -> Exception:
+    return planning_error(PlanRejectionReason.INVALID_PLAN, message, **details)
+
+
+def _walk_models(value: object) -> Iterator[BaseModel]:
+    """Yield nested Pydantic models without touching computed fields."""
+
+    if isinstance(value, BaseModel):
+        yield value
+        for field_name in type(value).model_fields:
+            yield from _walk_models(getattr(value, field_name))
+    elif isinstance(value, (tuple, list, set, frozenset)):
+        for item in value:
+            yield from _walk_models(item)
+    elif isinstance(value, Mapping):
+        for item in value.values():
+            yield from _walk_models(item)
+
+
+def _field_refs(node: BaseModel) -> Iterator[FieldRef]:
+    for model in _walk_models(node):
+        if isinstance(model, FieldRef):
+            yield model
+
+
+def _condition_refs(node: BaseModel) -> Iterator[str]:
+    for model in _walk_models(node):
+        if isinstance(model, Condition) and model.reference_node is not None:
+            yield model.reference_node
+
+
+def _check_field_scope(nodes: Sequence[BaseModel], scan_sheet: str) -> None:
+    """Reject fields outside the single sheet scanned by the plan."""
+
+    for node in nodes:
+        for field in _field_refs(node):
+            if field.sheet != scan_sheet:
+                raise _invalid(
+                    f"field {field.key!r} declares sheet {field.sheet!r}, but "
+                    f"this plan scans only {scan_sheet!r}",
+                    node=node.id,
+                    field=field.key,
+                    expected_sheet=scan_sheet,
+                    actual_sheet=field.sheet,
+                )
+
+
+def _check_reachability(
+    nodes: Sequence[BaseModel],
+    terminal: BaseModel,
+) -> None:
+    """Reject nodes that cannot influence the terminal node.
+
+    A node without an explicit ``source_node`` feeds the next node in the
+    linear chain; condition ``reference_node`` edges are dependencies as well.
+    """
+
+    known = {node.id for node in nodes}
+    positions = {node.id: index for index, node in enumerate(nodes)}
+    edges: dict[str, tuple[str, ...]] = {}
+    for index, node in enumerate(nodes):
+        producers: list[str] = []
+        if not isinstance(node, ScanNode):
+            source = getattr(node, "source_node", None)
+            if source is not None:
+                producers.append(source)
+            elif index > 0:
+                producers.append(nodes[index - 1].id)
+        producers.extend(_condition_refs(node))
+        unique_producers = tuple(dict.fromkeys(producers))
+        edges[node.id] = unique_producers
+        for producer in unique_producers:
+            if producer not in known:
+                raise _invalid(
+                    f"node {node.id!r} references unknown node {producer!r}",
+                    node=node.id,
+                    source=producer,
+                )
+            if positions[producer] >= index:
+                raise _invalid(
+                    f"node {node.id!r} references {producer!r}, which is not an "
+                    "earlier node",
+                    node=node.id,
+                    source=producer,
+                )
+
+    reachable: set[str] = set()
+    stack = [terminal.id]
+    while stack:
+        current = stack.pop()
+        if current in reachable:
+            continue
+        reachable.add(current)
+        stack.extend(edges.get(current, ()))
+
+    orphans = [node.id for node in nodes if node.id not in reachable]
+    if orphans:
+        raise _invalid(
+            f"node(s) {', '.join(orphans)} are not reachable from terminal "
+            f"{terminal.id!r}",
+            node=orphans[0],
+            terminal=terminal.id,
+            orphan_nodes=orphans,
+        )
+
+
+def _between_order_key(value: object, column_type: ColumnType) -> object:
+    if column_type is ColumnType.NUMERIC:
+        return float(value)  # type: ignore[arg-type]
+    if column_type is ColumnType.DATE:
+        parsed = parse_iso_date_literal(str(value))
+        if parsed is None:
+            raise _invalid(f"invalid date literal {value!r} in between condition")
+        if isinstance(parsed, datetime):
+            return parsed
+        return datetime.combine(parsed, datetime.min.time())
+    return value
+
+
+def _check_between_order(
+    condition: Condition,
+    column_type: ColumnType,
+    *,
+    node_id: str,
+) -> None:
+    lower = _between_order_key(condition.value, column_type)
+    upper = _between_order_key(condition.upper_value, column_type)
+    try:
+        inverted = lower > upper
+    except TypeError as exc:  # pragma: no cover - guarded by check_literal
+        raise _invalid(
+            f"between bounds in node {node_id!r} are not comparable",
+            node=node_id,
+        ) from exc
+    if inverted:
+        raise planning_error(
+            PlanRejectionReason.INVALID_VALUE,
+            f"between condition in node {node_id!r} has inverted bounds",
+            node=node_id,
+            field=condition.field.key,
+            lower=repr(condition.value),
+            upper=repr(condition.upper_value),
+        )
+
+
+def _column_for(
+    field: FieldRef,
+    schema: WorkbookSchema,
+    *,
+    node_id: str,
+) -> tuple[object, object]:
+    column = schema.column_by_key(field.key)
+    if column is None:
+        raise _invalid(
+            f"node {node_id!r} references unknown field {field.key!r}",
+            node=node_id,
+            field=field.key,
+        )
+    if column.sheet != field.sheet:
+        raise _invalid(
+            f"field {field.key!r} declares sheet {field.sheet!r} but the "
+            f"workbook has {column.sheet!r}",
+            node=node_id,
+            field=field.key,
+            expected_sheet=column.sheet,
+            actual_sheet=field.sheet,
+        )
+    if field.header and field.header != column.header_original:
+        raise _invalid(
+            f"field {field.key!r} header {field.header!r} does not match "
+            f"workbook header {column.header_original!r}",
+            node=node_id,
+            field=field.key,
+        )
+    return column, getattr(column, "data_type")
+
+
+def _check_field_usable(
+    field: FieldRef,
+    schema: WorkbookSchema,
+    *,
+    node_id: str,
+) -> object:
+    column, column_type = _column_for(field, schema, node_id=node_id)
+    if not comparable_column_type(column_type):
+        raise planning_error(
+            PlanRejectionReason.INVALID_FIELD_TYPE,
+            f"field {field.key!r} has unusable type {column_type.value}",
+            node=node_id,
+            field=field.key,
+            column_type=column_type.value,
+        )
+    return column
+
+
+def _check_condition_payload(
+    condition: Condition,
+    column_type: ColumnType,
+    *,
+    node_id: str,
+    earlier_nodes: Mapping[str, object],
+) -> None:
+    operator = condition.operator
+    if condition.reference_node is not None:
+        if condition.reference_node not in earlier_nodes:
+            raise _invalid(
+                f"condition in node {node_id!r} references "
+                f"{condition.reference_node!r}, which is not an earlier node",
+                node=node_id,
+                reference=condition.reference_node,
+            )
+        if not isinstance(earlier_nodes[condition.reference_node], AggregateNode):
+            raise _invalid(
+                f"condition in node {node_id!r} references "
+                f"{condition.reference_node!r}, which is not an aggregate node",
+                node=node_id,
+                reference=condition.reference_node,
+            )
+        if operator not in _ORDERED_OPERATORS:
+            raise planning_error(
+                PlanRejectionReason.INVALID_OPERATOR,
+                f"operator {operator.value!r} cannot compare against an "
+                "aggregate output",
+                node=node_id,
+                operator=operator.value,
+            )
+        if column_type is not ColumnType.NUMERIC:
+            raise planning_error(
+                PlanRejectionReason.INVALID_FIELD_TYPE,
+                f"field {condition.field.key!r} has type {column_type.value}; "
+                "an aggregate output can only be compared with a numeric field",
+                node=node_id,
+                field=condition.field.key,
+                column_type=column_type.value,
+            )
+        if condition.value is not None or condition.values or condition.upper_value is not None:
+            raise _invalid(
+                f"aggregate comparison in node {node_id!r} must not carry a "
+                "literal value",
+                node=node_id,
+            )
+        return
+
+    check_operator(operator, column_type, field_name=condition.field.key)
+    if operator is ComparisonOperator.BETWEEN:
+        if condition.value is None or condition.upper_value is None:
+            raise _invalid(
+                f"between condition in node {node_id!r} needs both bounds",
+                node=node_id,
+            )
+        if condition.values:
+            raise _invalid(
+                f"between condition in node {node_id!r} cannot use values",
+                node=node_id,
+            )
+        check_literal(
+            condition.value,
+            column_type,
+            field_name=condition.field.key,
+            operator=operator,
+        )
+        check_literal(
+            condition.upper_value,
+            column_type,
+            field_name=condition.field.key,
+            operator=operator,
+        )
+        _check_between_order(condition, column_type, node_id=node_id)
+        return
+
+    if operator in (ComparisonOperator.IN, ComparisonOperator.NOT_IN):
+        if not isinstance(condition.values, tuple) or not condition.values:
+            raise _invalid(
+                f"{operator.value} condition in node {node_id!r} needs values",
+                node=node_id,
+            )
+        if condition.value is not None or condition.upper_value is not None:
+            raise _invalid(
+                f"{operator.value} condition in node {node_id!r} cannot use "
+                "scalar value fields",
+                node=node_id,
+            )
+        for value in condition.values:
+            check_literal(
+                value,
+                column_type,
+                field_name=condition.field.key,
+                operator=operator,
+            )
+        return
+
+    if condition.value is None:
+        raise _invalid(
+            f"{operator.value} condition in node {node_id!r} has no value",
+            node=node_id,
+        )
+    if condition.values or condition.upper_value is not None:
+        raise _invalid(
+            f"{operator.value} condition in node {node_id!r} has unexpected "
+            "value payload",
+            node=node_id,
+        )
+    check_literal(
+        condition.value,
+        column_type,
+        field_name=condition.field.key,
+        operator=operator,
+    )
+
+
+def _check_condition(
+    expression: Condition | FilterGroup,
+    schema: WorkbookSchema,
+    *,
+    node_id: str,
+    earlier_nodes: Mapping[str, object],
+) -> None:
+    if isinstance(expression, Condition):
+        _check_field_usable(expression.field, schema, node_id=node_id)
+        _, column_type = _column_for(expression.field, schema, node_id=node_id)
+        _check_condition_payload(
+            expression,
+            column_type,
+            node_id=node_id,
+            earlier_nodes=earlier_nodes,
+        )
+        return
+    if not expression.conditions:
+        raise _invalid(f"empty condition group in node {node_id!r}", node=node_id)
+    for child in expression.conditions:
+        _check_condition(
+            child,
+            schema,
+            node_id=node_id,
+            earlier_nodes=earlier_nodes,
+        )
+
+
+def _check_target_cell(value: str | None, *, node_id: str) -> str:
+    if value is None:
+        raise _invalid(f"write node {node_id!r} has no target cell", node=node_id)
+    return parse_a1_cell(value, node_id=node_id)
+
+
+def validate_plan(
+    plan: OperationPlan,
+    config: AppConfig,
+    schema: WorkbookSchema,
+) -> ValidatedPlan:
+    """Validate an AST and issue the opaque execution hand-off token.
+
+    The wrapped AST is returned unchanged on success. No normalisation,
+    omission or repair is performed on failure. The token binds the validated
+    config/schema context; only successful validation can create one.
+    """
+
+    if not isinstance(plan, OperationPlan):
+        raise _invalid(
+            "validate_plan requires an already-constructed OperationPlan; "
+            "raw dicts and other objects are never coerced or repaired",
+            expected_type="OperationPlan",
+            actual_type=type(plan).__name__,
+        )
+
+    if plan.schema_version not in _SUPPORTED_SCHEMA_VERSIONS:
+        raise _invalid(
+            f"unsupported AST schema version {plan.schema_version}",
+            schema_version=plan.schema_version,
+            supported=sorted(_SUPPORTED_SCHEMA_VERSIONS),
+        )
+
+    try:
+        validate_phase(plan, config.phase.current_phase)
+    except UnsupportedOperationError as exc:
+        raise planning_error(
+            PlanRejectionReason.PHASE_GATED,
+            exc.message,
+            **exc.details,
+        ) from exc
+
+    if config.confidence.schema_validity_required and not schema.is_reliable:
+        raise planning_error(
+            PlanRejectionReason.UNRELIABLE_SCHEMA,
+            "workbook schema is not reliable; no AST may be approved from it",
+            workbook_id=schema.workbook_id,
+        )
+
+    nodes = plan.nodes
+    if not nodes or not isinstance(nodes[0], ScanNode):
+        raise _invalid("a valid plan starts with a scan node")
+    if sum(isinstance(node, ScanNode) for node in nodes) != 1:
+        raise _invalid("a valid plan has exactly one scan node")
+    if schema.sheet(nodes[0].sheet) is None:
+        raise planning_error(
+            PlanRejectionReason.UNRESOLVED_FIELD,
+            f"scan sheet {nodes[0].sheet!r} does not exist in this workbook",
+            sheet=nodes[0].sheet,
+        )
+
+    if isinstance(nodes[-1], EmitNode) and nodes[-1].kind is EmitKind.FORMULA:
+        raise _invalid("a formula emit must be followed by a write node")
+
+    seen: set[str] = set()
+    earlier: dict[str, object] = {}
+    terminal_count = 0
+    for node in nodes:
+        if node.id in seen:
+            raise _invalid(f"duplicate node id {node.id!r}", node=node.id)
+        seen.add(node.id)
+        kind = NodeKind(node.node)
+        if kind in _UNSUPPORTED_NODE_KINDS:
+            raise planning_error(
+                PlanRejectionReason.PHASE_GATED,
+                f"node kind {kind.value!r} is not supported by the Step 6 "
+                "planner or validator",
+                operation=kind.value,
+                required_phase=NODE_PHASE[kind],
+                current_phase=config.phase.current_phase,
+            )
+
+        source = getattr(node, "source_node", None)
+        if source is not None and source not in earlier:
+            raise _invalid(
+                f"node {node.id!r} references {source!r} before it is defined",
+                node=node.id,
+                source=source,
+            )
+
+        if isinstance(node, ScanNode):
+            if node.cell_range is not None:
+                parse_a1_range(node.cell_range, node_id=node.id)
+        elif isinstance(node, FilterNode):
+            if node.condition_tree is not None:
+                _check_condition(
+                    node.condition_tree,
+                    schema,
+                    node_id=node.id,
+                    earlier_nodes=earlier,
+                )
+            for condition in node.conditions:
+                _check_condition(
+                    condition,
+                    schema,
+                    node_id=node.id,
+                    earlier_nodes=earlier,
+                )
+        elif isinstance(node, AggregateNode):
+            if node.function.value not in {"sum", "average", "count", "min", "max"}:
+                raise planning_error(
+                    PlanRejectionReason.INVALID_OPERATOR,
+                    f"aggregate {node.function.value!r} is not approved for Phase 1",
+                    aggregate=node.function.value,
+                )
+            if node.function.value != "count":
+                if node.field is None:
+                    raise _invalid(
+                        f"aggregate node {node.id!r} has no target field",
+                        node=node.id,
+                    )
+                column = _check_field_usable(node.field, schema, node_id=node.id)
+                if getattr(column, "data_type") is not ColumnType.NUMERIC:
+                    raise planning_error(
+                        PlanRejectionReason.INVALID_FIELD_TYPE,
+                        f"aggregate {node.function.value!r} requires a numeric "
+                        f"field, got {getattr(column, 'data_type').value}",
+                        node=node.id,
+                        field=node.field.key,
+                        aggregate=node.function.value,
+                    )
+            elif node.field is not None:
+                _check_field_usable(node.field, schema, node_id=node.id)
+        elif isinstance(node, SortNode):
+            for key in node.keys:
+                _check_field_usable(key.field, schema, node_id=node.id)
+            if node.limit is not None and node.limit < 1:
+                raise _invalid(
+                    f"sort node {node.id!r} has a non-positive limit",
+                    node=node.id,
+                    limit=node.limit,
+                )
+        elif isinstance(node, EmitNode):
+            if node.source_node is not None and node.source_node not in earlier:
+                raise _invalid(
+                    f"emit node {node.id!r} references an unknown source",
+                    node=node.id,
+                )
+        elif isinstance(node, WriteNode):
+            if node.content is not WriteContent.FORMULA:
+                raise _invalid(
+                    f"write node {node.id!r} content {node.content.value!r} is "
+                    "not planned in Step 6",
+                    node=node.id,
+                )
+            if schema.sheet(node.target_sheet) is None:
+                raise planning_error(
+                    PlanRejectionReason.UNRESOLVED_FIELD,
+                    f"write target sheet {node.target_sheet!r} does not exist",
+                    node=node.id,
+                    sheet=node.target_sheet,
+                )
+            _check_target_cell(node.target_cell, node_id=node.id)
+            if node.source_node is None:
+                raise _invalid(
+                    f"write node {node.id!r} has no source node",
+                    node=node.id,
+                )
+        else:  # pragma: no cover - future phase nodes are rejected above
+            raise _invalid(f"unknown node type {kind.value!r}", node=node.id)
+
+        if isinstance(node, WriteNode) or (
+            isinstance(node, EmitNode) and node.kind is not EmitKind.FORMULA
+        ):
+            terminal_count += 1
+        earlier[node.id] = node
+
+    if terminal_count != 1:
+        raise _invalid("a valid plan has exactly one terminal emit or write node")
+    if not isinstance(nodes[-1], (EmitNode, WriteNode)):
+        raise _invalid("a valid plan ends with an emit or write node")
+
+    terminal = nodes[-1]
+    if isinstance(terminal, WriteNode):
+        source = plan.node(str(terminal.source_node))
+        if not isinstance(source, EmitNode) or source.kind is not EmitKind.FORMULA:
+            raise _invalid(
+                "a formula write must be sourced from a formula emit node",
+                node=terminal.id,
+            )
+    elif terminal.kind is EmitKind.FORMULA:
+        raise _invalid("a formula emit must be followed by a write node")
+
+    _check_field_scope(nodes, nodes[0].sheet)
+    _check_reachability(nodes, terminal)
+
+    return _issue_validated_plan(plan, config=config, schema=schema)
+
+
+def validation_reasons(error: Exception) -> tuple[str, ...]:
+    """Stable, human-readable reasons from a validation failure."""
+
+    details: Mapping[str, object]
+    if hasattr(error, "details") and isinstance(getattr(error, "details"), Mapping):
+        details = getattr(error, "details")
+        reason = str(details.get("reason", PlanRejectionReason.INVALID_PLAN.value))
+    else:
+        details = {}
+        reason = PlanRejectionReason.INVALID_PLAN.value
+    message = getattr(error, "message", str(error))
+    return (f"{reason}: {message}",)
+
+
+__all__ = ["is_finite_number", "validate_plan", "validation_reasons"]

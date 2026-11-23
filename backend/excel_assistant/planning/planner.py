@@ -1,0 +1,578 @@
+"""Pure NLU-to-plan translation (Step 6).
+
+The planner is a transformation:
+
+``ConfidenceDecision + WorkbookSchema + AppConfig -> PlanningOutcome``
+
+It consumes evidence that already exists in the decision's ``NLUResult``. It
+never re-reads the natural-language query, never opens or writes a workbook,
+never generates a formula string and never imports the execution layer.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Callable
+from typing import Final
+
+from pydantic import ValidationError
+
+from excel_assistant.config import AppConfig, load_config
+from excel_assistant.enums import Decision
+from excel_assistant.errors import PlanningError
+from excel_assistant.planning.errors import (
+    planning_error,
+    take_traces,
+    validation_error,
+    with_traces,
+)
+from excel_assistant.planning.resolution import FieldResolver, _entity_text
+from excel_assistant.planning.translation import translate_condition, translate_group
+from excel_assistant.planning.validation import validate_plan
+from excel_assistant.schemas.confidence import ConfidenceDecision, ConfidenceSource
+from excel_assistant.schemas.nlu import (
+    ConditionGroup,
+    ConditionSpec,
+    DetectedEntity,
+    EntityKind,
+    Intent,
+    NLUResult,
+    ResolutionTrace,
+    SortDirection,
+    intent_phase,
+)
+from excel_assistant.schemas.plan import (
+    AggregateNode,
+    EmitKind,
+    EmitNode,
+    FieldRef,
+    FilterGroup,
+    FilterNode,
+    LogicalCombine,
+    OperationPlan,
+    ScanNode,
+    plan_id_from_ast,
+    SortKey,
+    SortNode,
+    WriteContent,
+    WriteNode,
+)
+from excel_assistant.schemas.planning import (
+    PlanRejectionReason,
+    PlanStatus,
+    PlanningOutcome,
+)
+from excel_assistant.schemas.workbook import WorkbookSchema
+
+_BLOCKING_PREFIXES: Final[tuple[str, ...]] = (
+    "unresolved-filter-field:",
+    "missing-value-filter:",
+    "multiple-aggregate-functions:",
+    "operation-negated:",
+    "intent-not-recognized:",
+    "unsupported-aggregate:",
+    "intent-ambiguity:",
+    "ambiguous-exclusion-field:",
+    "aggregate-comparison:",
+    "negation-without-predicate:",
+)
+_SUPPORTED_INTENTS: Final[frozenset[Intent]] = frozenset(
+    {
+        Intent.AGGREGATE,
+        Intent.FILTER_ROWS,
+        Intent.SORT_ROWS,
+        Intent.FORMULA_WRITE,
+        Intent.SCHEMA_QUERY,
+    }
+)
+_CELL_RE: Final[re.Pattern[str]] = re.compile(
+    r"^\$?([A-Za-z]{1,3})\$?([1-9][0-9]{0,6})$"
+)
+
+
+def _first_blocker(warnings: tuple[str, ...]) -> str | None:
+    for warning in warnings:
+        if warning.startswith(_BLOCKING_PREFIXES):
+            return warning
+    return None
+
+
+def _warning_key(entity: DetectedEntity) -> tuple[object, ...]:
+    return (
+        entity.kind,
+        _entity_text(entity).casefold(),
+        entity.span_start,
+        entity.span_end,
+    )
+
+
+def _condition_fields(result: NLUResult) -> tuple[DetectedEntity, ...]:
+    found: list[DetectedEntity] = []
+
+    def visit(expression: ConditionSpec | ConditionGroup) -> None:
+        if isinstance(expression, ConditionSpec):
+            found.append(expression.field)
+            return
+        for child in expression.conditions:
+            visit(child)
+
+    for condition in result.conditions:
+        visit(condition)
+    if result.condition_group is not None:
+        visit(result.condition_group)
+    return tuple(found)
+
+
+class OperationPlanner:
+    """Build and validate a deterministic operation plan."""
+
+    def __init__(self, config: AppConfig | None = None) -> None:
+        self.config = config or load_config()
+
+    def plan(
+        self,
+        decision: ConfidenceDecision,
+        schema: WorkbookSchema,
+    ) -> PlanningOutcome:
+        """Return a planned outcome or a typed, evidence-preserving rejection."""
+
+        result = decision.result
+        warnings = tuple(result.warnings)
+        # Traces are request-local: never read from planner state or a previous
+        # planning attempt.
+        traces: tuple[ResolutionTrace, ...] = ()
+
+        if decision.decision is not Decision.PROCEED:
+            return self._reject(
+                PlanRejectionReason.DECISION_NOT_PROCEED,
+                f"confidence decision is {decision.decision.value}, not proceed",
+                warnings=warnings,
+                traces=traces,
+                schema=schema,
+                decision=decision.decision.value,
+            )
+
+        if decision.source is not ConfidenceSource.RULES or decision.model_prediction is not None:
+            return self._reject(
+                PlanRejectionReason.SEMANTIC_ORIGIN,
+                "only a rules-originated decision can authorize a plan; "
+                "semantic predictions are advisory",
+                warnings=warnings,
+                traces=traces,
+                schema=schema,
+                source=decision.source.value,
+            )
+
+        blocker = _first_blocker(warnings)
+        if blocker is not None or decision.conflicts:
+            detail = blocker or "; ".join(decision.conflicts)
+            return self._reject(
+                PlanRejectionReason.BLOCKED_EVIDENCE,
+                f"Step 3/5 evidence blocks planning: {detail}",
+                warnings=warnings,
+                traces=traces,
+                schema=schema,
+                evidence=detail,
+            )
+
+        try:
+            built, traces = self._build_plan(decision, schema)
+            validated = validate_plan(built, self.config, schema)
+        except ValidationError as exc:
+            converted = validation_error(exc)
+            return self._reject(
+                PlanRejectionReason.INVALID_PLAN,
+                converted.message,
+                warnings=warnings,
+                traces=traces,
+                schema=schema,
+                **{
+                    key: value
+                    for key, value in converted.details.items()
+                    if key != "reason"
+                },
+            )
+        except PlanningError as exc:
+            # A build failure may have recorded traces before raising; a
+            # validation failure reuses the traces returned by the build.
+            carried = tuple(
+                item
+                for item in take_traces(exc)
+                if isinstance(item, ResolutionTrace)
+            )
+            if carried:
+                traces = carried
+            reason_value = str(exc.details.get("reason", PlanRejectionReason.INVALID_PLAN.value))
+            try:
+                reason = PlanRejectionReason(reason_value)
+            except ValueError:
+                reason = PlanRejectionReason.INVALID_PLAN
+            return self._reject(
+                reason,
+                exc.message,
+                warnings=warnings,
+                traces=traces,
+                schema=schema,
+                **{key: value for key, value in exc.details.items() if key != "reason"},
+            )
+
+        return PlanningOutcome(
+            status=PlanStatus.PLANNED,
+            plan=validated,
+            warnings=warnings,
+            traces=traces,
+            workbook_hash=schema.workbook_hash,
+        )
+
+    def _reject(
+        self,
+        reason: PlanRejectionReason,
+        message: str,
+        *,
+        warnings: tuple[str, ...],
+        traces: tuple[ResolutionTrace, ...],
+        schema: WorkbookSchema,
+        **details: object,
+    ) -> PlanningOutcome:
+        return PlanningOutcome(
+            status=PlanStatus.REJECTED,
+            rejection=reason,
+            reasons=self._reason_pair(reason, message),
+            warnings=warnings,
+            traces=traces,
+            details=details,
+            workbook_hash=schema.workbook_hash,
+        )
+
+    @staticmethod
+    def _reason_pair(reason: PlanRejectionReason, message: str) -> tuple[str, ...]:
+        return (f"{reason.value}: {message}",)
+
+    def _build_plan(
+        self,
+        decision: ConfidenceDecision,
+        schema: WorkbookSchema,
+    ) -> tuple[OperationPlan, tuple[ResolutionTrace, ...]]:
+        result = decision.result
+        intent = result.intent
+        required_phase = intent_phase(intent)
+        if required_phase > self.config.phase.current_phase:
+            raise planning_error(
+                PlanRejectionReason.PHASE_GATED,
+                f"intent {intent.value!r} requires phase {required_phase}; "
+                f"current phase is {self.config.phase.current_phase}",
+                intent=intent.value,
+                required_phase=required_phase,
+                current_phase=self.config.phase.current_phase,
+            )
+        if intent not in _SUPPORTED_INTENTS:
+            raise planning_error(
+                PlanRejectionReason.UNSUPPORTED_INTENT,
+                f"intent {intent.value!r} has no Phase 1 planner",
+                intent=intent.value,
+            )
+
+        sheet_hint = self._sheet_hint(result, schema)
+        resolver = FieldResolver(
+            self.config,
+            schema,
+            preferred_sheet=sheet_hint,
+            resolutions=result.resolutions,
+        )
+        try:
+            cache: dict[DetectedEntity, FieldRef] = {}
+
+            def resolve(entity: DetectedEntity) -> FieldRef:
+                if entity not in cache:
+                    cache[entity] = resolver.resolve(entity)
+                return cache[entity]
+
+            used_fields = list(_condition_fields(result))
+            used_fields.extend(
+                sort.field for sort in result.sorts if sort.field is not None
+            )
+            used_keys = {_warning_key(entity) for entity in used_fields}
+
+            filter_expression = self._filter_expression(result, resolver, cache)
+            aggregate_field = self._aggregate_field(result, used_keys, resolve)
+            sort_keys, sort_limit = self._sort_keys(result, resolve)
+            sheet = sheet_hint or self._infer_sheet(cache, schema)
+
+            nodes: list[object] = [ScanNode(id="scan1", sheet=sheet)]
+            if filter_expression is not None:
+                if isinstance(filter_expression, FilterGroup):
+                    nodes.append(
+                        FilterNode(id="filter1", condition_tree=filter_expression)
+                    )
+                else:
+                    nodes.append(
+                        FilterNode(
+                            id="filter1",
+                            conditions=(filter_expression,),
+                            combine=LogicalCombine.AND,
+                        )
+                    )
+
+            if intent in (Intent.AGGREGATE, Intent.FORMULA_WRITE):
+                function = result.aggregate_function
+                if function is None:
+                    raise planning_error(
+                        PlanRejectionReason.MISSING_PARAMETER,
+                        "an aggregate function is required for this intent",
+                        intent=intent.value,
+                    )
+                nodes.append(
+                    AggregateNode(
+                        id="aggregate1",
+                        function=function,
+                        field=aggregate_field,
+                    )
+                )
+
+            if sort_keys:
+                nodes.append(
+                    SortNode(id="sort1", keys=sort_keys, limit=sort_limit)
+                )
+
+            last_id = str(getattr(nodes[-1], "id"))
+            if intent is Intent.FORMULA_WRITE:
+                if result.sorts:
+                    raise planning_error(
+                        PlanRejectionReason.INVALID_PLAN,
+                        "sorting is not part of the Phase 1 formula-write plan",
+                    )
+                target_sheet, target_cell = self._write_target(result, schema, sheet)
+                nodes.append(
+                    EmitNode(id="emit1", kind=EmitKind.FORMULA, source_node=last_id)
+                )
+                nodes.append(
+                    WriteNode(
+                        id="write1",
+                        target_sheet=target_sheet,
+                        target_cell=target_cell,
+                        content=WriteContent.FORMULA,
+                        source_node="emit1",
+                    )
+                )
+            else:
+                kind = EmitKind.VALUE if intent is Intent.AGGREGATE else EmitKind.TABLE
+                nodes.append(EmitNode(id="emit1", kind=kind, source_node=last_id))
+
+            node_tuple = tuple(nodes)  # type: ignore[arg-type]
+            plan = OperationPlan(
+                plan_id=self._plan_id(node_tuple),
+                query=decision.raw_query,
+                nodes=node_tuple,
+            )
+            return plan, resolver.traces
+        except PlanningError as exc:
+            # Preserve the traces recorded before the failure so the rejection
+            # outcome can report the same evidence as a successful plan.
+            raise with_traces(exc, resolver.traces) from exc
+        except ValidationError as exc:
+            raise with_traces(validation_error(exc), resolver.traces) from exc
+
+    def _filter_expression(
+        self,
+        result: NLUResult,
+        resolver: FieldResolver,
+        cache: dict[DetectedEntity, FieldRef],
+    ) -> object | None:
+        del cache  # translation uses the resolver with its own trace cache
+        if result.condition_group is not None:
+            return translate_group(result.condition_group, resolver)
+        if not result.conditions:
+            return None
+        translated = tuple(
+            translate_condition(condition, resolver)
+            for condition in result.conditions
+        )
+        if len(translated) == 1:
+            return translated[0]
+        return FilterGroup(
+            operator=LogicalCombine.AND,
+            conditions=translated,  # type: ignore[arg-type]
+        )
+
+    def _aggregate_field(
+        self,
+        result: NLUResult,
+        used_keys: set[tuple[object, ...]],
+        resolve: Callable[[DetectedEntity], FieldRef],
+    ) -> FieldRef | None:
+        candidates: list[DetectedEntity] = []
+        seen: set[str] = set()
+        for entity in result.entities:
+            if entity.kind is not EntityKind.COLUMN:
+                continue
+            if _warning_key(entity) in used_keys:
+                continue
+            target = _entity_text(entity).casefold()
+            if not target or target in seen:
+                continue
+            seen.add(target)
+            candidates.append(entity)
+
+        refs = [resolve(entity) for entity in candidates]
+        unique = {ref.key: ref for ref in refs}
+        if len(unique) > 1:
+            raise planning_error(
+                PlanRejectionReason.AMBIGUOUS_FIELD,
+                "more than one aggregate target column was supplied",
+                candidates=sorted(unique),
+            )
+        if unique:
+            return next(iter(unique.values()))
+        if result.aggregate_function is not None and result.aggregate_function.value != "count":
+            raise planning_error(
+                PlanRejectionReason.MISSING_PARAMETER,
+                f"{result.aggregate_function.value} requires an explicit target column",
+            )
+        return None
+
+    def _sort_keys(
+        self,
+        result: NLUResult,
+        resolve: Callable[[DetectedEntity], FieldRef],
+    ) -> tuple[tuple[SortKey, ...], int | None]:
+        keys: list[SortKey] = []
+        limits: list[int] = []
+        for spec in result.sorts:
+            if spec.field is None:
+                raise planning_error(
+                    PlanRejectionReason.MISSING_PARAMETER,
+                    "a sort has no resolved field; the AST cannot reference "
+                    "an aggregate output as a sort key",
+                )
+            field = resolve(spec.field)
+            keys.append(
+                SortKey(
+                    field=field,
+                    ascending=spec.direction is SortDirection.ASCENDING,
+                )
+            )
+            if spec.limit is not None:
+                limits.append(spec.limit)
+        if len(set(limits)) > 1:
+            raise planning_error(
+                PlanRejectionReason.INVALID_VALUE,
+                "multiple sort limits disagree",
+                limits=limits,
+            )
+        return tuple(keys), limits[0] if limits else None
+
+    def _sheet_hint(self, result: NLUResult, schema: WorkbookSchema) -> str | None:
+        matches: set[str] = set()
+        for entity in result.entities:
+            if entity.kind is not EntityKind.SHEET:
+                continue
+            target = _entity_text(entity).casefold()
+            found = [
+                sheet.name
+                for sheet in schema.sheets
+                if sheet.name.casefold() == target
+            ]
+            if not found:
+                raise planning_error(
+                    PlanRejectionReason.UNRESOLVED_FIELD,
+                    f"sheet {_entity_text(entity)!r} is not in this workbook",
+                    sheet=_entity_text(entity),
+                )
+            matches.update(found)
+        ordered = sorted(matches, key=str.casefold)
+        if len(ordered) > 1:
+            raise planning_error(
+                PlanRejectionReason.AMBIGUOUS_FIELD,
+                "more than one sheet was named",
+                sheets=ordered,
+            )
+        return ordered[0] if ordered else None
+
+    def _infer_sheet(
+        self,
+        cache: dict[DetectedEntity, FieldRef],
+        schema: WorkbookSchema,
+    ) -> str:
+        sheets = sorted({field.sheet for field in cache.values()})
+        if len(sheets) > 1:
+            raise planning_error(
+                PlanRejectionReason.AMBIGUOUS_FIELD,
+                "the plan spans more than one sheet",
+                sheets=sheets,
+            )
+        if len(sheets) == 1:
+            return sheets[0]
+        available = [sheet.name for sheet in schema.sheets]
+        if len(available) == 1:
+            return available[0]
+        raise planning_error(
+            PlanRejectionReason.MISSING_PARAMETER,
+            "no sheet was named and the workbook has more than one sheet",
+            sheets=available,
+        )
+
+    def _write_target(
+        self,
+        result: NLUResult,
+        schema: WorkbookSchema,
+        sheet: str,
+    ) -> tuple[str, str]:
+        candidates: list[tuple[str | None, str]] = []
+        seen: set[tuple[str | None, str]] = set()
+        for entity in result.entities:
+            if entity.kind not in (EntityKind.RANGE, EntityKind.VALUE):
+                continue
+            raw = _entity_text(entity)
+            if "!" in raw:
+                prefix, cell_text = raw.split("!", 1)
+            else:
+                prefix, cell_text = None, raw
+            match = _CELL_RE.fullmatch(cell_text.strip())
+            if match is None:
+                continue
+            normalized = (prefix.strip() or None, f"{match.group(1).upper()}{match.group(2)}")
+            if normalized not in seen:
+                seen.add(normalized)
+                candidates.append(normalized)
+
+        if not candidates:
+            raise planning_error(
+                PlanRejectionReason.MISSING_PARAMETER,
+                "a formula write requires an explicit target cell",
+            )
+        if len(candidates) > 1:
+            raise planning_error(
+                PlanRejectionReason.AMBIGUOUS_FIELD,
+                "more than one formula target cell was supplied",
+                targets=[f"{prefix or sheet}!{cell}" for prefix, cell in candidates],
+            )
+
+        prefix, cell = candidates[0]
+        if prefix is None:
+            return sheet, cell
+        match = [item for item in schema.sheets if item.name.casefold() == prefix.casefold()]
+        if not match:
+            raise planning_error(
+                PlanRejectionReason.UNRESOLVED_FIELD,
+                f"formula target sheet {prefix!r} is not in this workbook",
+                sheet=prefix,
+            )
+        return match[0].name, cell
+
+    def _plan_id(self, nodes: tuple[object, ...]) -> str:
+        """Content-addressed id from the final AST (query/metadata-independent)."""
+
+        return plan_id_from_ast(nodes)  # type: ignore[arg-type]
+
+
+def plan_operation(
+    decision: ConfidenceDecision,
+    schema: WorkbookSchema,
+    config: AppConfig | None = None,
+) -> PlanningOutcome:
+    """Functional entry point for planning a confidence decision."""
+
+    return OperationPlanner(config).plan(decision, schema)
+
+
+__all__ = ["OperationPlanner", "plan_operation"]

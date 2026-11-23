@@ -1,0 +1,140 @@
+"""Execution, provenance and preflight contract tests."""
+
+from __future__ import annotations
+
+import pytest
+from pydantic import ValidationError
+
+from excel_assistant.enums import EngineTag, RecalcState, WritePolicy
+from excel_assistant.schemas.execution import (
+    AuditEntry,
+    ExecutionResult,
+    ExecutionStatus,
+    FidelityFinding,
+    FidelityReport,
+    FidelityRisk,
+    FormulaSpec,
+    IndependentValue,
+    SourceFormulaCell,
+    SourceIntegrityReport,
+)
+
+pytestmark = pytest.mark.unit
+
+
+def test_formula_spec_requires_excel_prefix() -> None:
+    with pytest.raises(ValidationError):
+        FormulaSpec(formula="SUM(A1:A2)", target_sheet="Results")
+
+    spec = FormulaSpec(
+        formula="=SUM(A1:A2)",
+        target_sheet="Assistant Results",
+        target_cell="H2",
+        explanation="Sum of A1:A2",
+        functions_used=("SUM",),
+    )
+    assert spec.formula.startswith("=")
+
+
+def test_formula_target_cell_validation() -> None:
+    with pytest.raises(ValidationError):
+        FormulaSpec(
+            formula="=SUM(A1:A2)",
+            target_sheet="Results",
+            target_cell="Results!A1",
+        )
+    with pytest.raises(ValidationError):
+        FormulaSpec(
+            formula="=SUM(A1:A2)",
+            target_sheet="Results",
+            target_cell="Total1",
+        )
+
+    absolute = FormulaSpec(
+        formula="=SUM($A$1:$A$2)",
+        target_sheet="Results",
+        target_cell="$H$2",
+    )
+    assert absolute.target_cell == "$H$2"
+
+
+def test_fidelity_report_detects_risks() -> None:
+    report = FidelityReport(
+        path="hr.xlsx",
+        findings=(
+            FidelityFinding(
+                risk=FidelityRisk.CHARTS,
+                parts=("xl/charts/chart1.xml",),
+                impact="Charts may not survive a save",
+            ),
+        ),
+    )
+    assert report.has_risks is True
+    assert FidelityReport(path="clean.xlsx").has_risks is False
+
+
+def test_source_integrity_report() -> None:
+    report = SourceIntegrityReport(
+        path="hr.xlsx",
+        uncached_formula_cells=(
+            SourceFormulaCell(sheet="Employees", cell="D2", formula="=B2*C2"),
+        ),
+        cached_formula_cells=4,
+    )
+    assert report.has_uncached is True
+
+    clean = SourceIntegrityReport(path="hr.xlsx", cached_formula_cells=4)
+    assert clean.has_uncached is False
+
+
+def test_execution_result_rules() -> None:
+    value_only = ExecutionResult(status=ExecutionStatus.OK, message="computed")
+    assert value_only.recalc_state is None
+
+    formula = FormulaSpec(formula="=SUM(A1:A2)", target_sheet="Results")
+    preview = ExecutionResult(
+        status=ExecutionStatus.OK,
+        message="formula generated; awaiting write confirmation",
+        formula=formula,
+    )
+    assert preview.output_path is None
+    assert preview.recalc_state is RecalcState.PENDING
+
+    with pytest.raises(ValidationError):
+        ExecutionResult(status=ExecutionStatus.FAILED, message="boom")
+
+    failed = ExecutionResult(
+        status=ExecutionStatus.FAILED,
+        message="boom",
+        errors=("formula invalid",),
+    )
+    assert failed.errors == ("formula invalid",)
+
+
+def test_independent_value_is_tagged_as_pandas() -> None:
+    value = IndependentValue(value=42.5)
+    assert value.engine is EngineTag.PANDAS_INDEPENDENT
+
+    nan = IndependentValue(is_nan=True)
+    assert nan.value is None
+
+    error = IndependentValue(error="#DIV/0!")
+    assert error.engine is EngineTag.PANDAS_INDEPENDENT
+
+    with pytest.raises(ValidationError):
+        IndependentValue(value=1.0, is_nan=True)
+    with pytest.raises(ValidationError):
+        IndependentValue(value=1.0, error="#DIV/0!")
+    with pytest.raises(ValidationError):
+        IndependentValue(is_nan=True, error="#DIV/0!")
+
+
+def test_audit_entry_defaults() -> None:
+    entry = AuditEntry(
+        plan_id="plan-1",
+        ast_hash="deadbeef",
+        source_path="hr.xlsx",
+        write_policy=WritePolicy.COPY_ONLY,
+    )
+    assert len(entry.run_id) == 32
+    assert entry.timestamp.tzinfo is not None

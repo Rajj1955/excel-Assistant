@@ -1,0 +1,35 @@
+# Virtual environment
+.venv/
+venv/
+
+# Python artefacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+
+# Test / tooling caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+htmlcov/
+.coverage
+coverage.xml
+
+# Generated model artefacts (rebuildable offline via training bootstrap)
+backend/models/*
+!backend/models/.gitkeep
+
+# Generated evaluation reports
+backend/reports/*
+!backend/reports/.gitkeep
+
+# Generated output workbooks
+*_assistant.xlsx
+*_assistant.xlsm
+*.backup_*.xlsx
+
+# OS noise
+.DS_Store
+Thumbs.db

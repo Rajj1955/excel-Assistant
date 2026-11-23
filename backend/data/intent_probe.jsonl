@@ -1,0 +1,72 @@
+{"text": "what's my total spend", "intent": "aggregate"}
+{"text": "give me the sum of all bonuses", "intent": "aggregate"}
+{"text": "add together every value in the amount column", "intent": "aggregate"}
+{"text": "find the mean of the scores", "intent": "aggregate"}
+{"text": "how many entries are there", "intent": "aggregate"}
+{"text": "what's the maximum value we recorded", "intent": "aggregate"}
+{"text": "count the rows in this table", "intent": "aggregate"}
+{"text": "what is the smallest price in the list", "intent": "aggregate"}
+{"text": "keep only the rows from the north region", "intent": "filter_rows"}
+{"text": "I need every customer that isn't active", "intent": "filter_rows"}
+{"text": "leave out the cancelled orders", "intent": "filter_rows"}
+{"text": "show me the people with a score under 40", "intent": "filter_rows"}
+{"text": "fetch the items priced at 20 or less", "intent": "filter_rows"}
+{"text": "only display records where the city is Pune", "intent": "filter_rows"}
+{"text": "exclude the rows belonging to Finance", "intent": "filter_rows"}
+{"text": "which staff members earn no bonus", "intent": "filter_rows"}
+{"text": "arrange the list from the largest amount to the smallest", "intent": "sort_rows"}
+{"text": "put the records in order of age", "intent": "sort_rows"}
+{"text": "who are the ten highest paid people", "intent": "sort_rows"}
+{"text": "give me the five cheapest products", "intent": "sort_rows"}
+{"text": "sequence the rows by date", "intent": "sort_rows"}
+{"text": "list the team from youngest to oldest", "intent": "sort_rows"}
+{"text": "which three customers spent the most", "intent": "sort_rows"}
+{"text": "order everything by quantity, biggest first", "intent": "sort_rows"}
+{"text": "type this into cell C4: =SUM(A1:A9)", "intent": "formula_write"}
+{"text": "I want an equation in D2 that adds the two cells", "intent": "formula_write"}
+{"text": "fill E7 with a formula that averages the column", "intent": "formula_write"}
+{"text": "place =COUNTIF(B:B,\"open\") in F2", "intent": "formula_write"}
+{"text": "how can I make a formula that rounds the total", "intent": "formula_write"}
+{"text": "write an IF statement formula in cell G3", "intent": "formula_write"}
+{"text": "calculate the total with a spreadsheet formula in B10", "intent": "formula_write"}
+{"text": "insert =TODAY() into A1", "intent": "formula_write"}
+{"text": "what am I looking at in this file", "intent": "schema_query"}
+{"text": "name every tab in the workbook", "intent": "schema_query"}
+{"text": "tell me what fields exist", "intent": "schema_query"}
+{"text": "is there a phone column", "intent": "schema_query"}
+{"text": "which headers does the second sheet use", "intent": "schema_query"}
+{"text": "how wide is the table", "intent": "schema_query"}
+{"text": "give me an overview of the workbook", "intent": "schema_query"}
+{"text": "what is stored in this spreadsheet", "intent": "schema_query"}
+{"text": "bring the department over for employee 42", "intent": "lookup"}
+{"text": "what's the name matching id 105", "intent": "lookup"}
+{"text": "find the row with SKU 77 and show its price", "intent": "lookup"}
+{"text": "cross-reference the orders against customers", "intent": "lookup"}
+{"text": "map each order to its customer name", "intent": "lookup"}
+{"text": "retrieve the hire date using the employee id", "intent": "lookup"}
+{"text": "pull the matching description from the product table", "intent": "lookup"}
+{"text": "which customer corresponds to order 9001", "intent": "lookup"}
+{"text": "turn the monthly revenue into a bar graph", "intent": "create_chart"}
+{"text": "I'd like a visual of sales", "intent": "create_chart"}
+{"text": "render a pie diagram for the categories", "intent": "create_chart"}
+{"text": "make a visual comparison of profit across regions", "intent": "create_chart"}
+{"text": "draw the trend of visitors over time", "intent": "create_chart"}
+{"text": "add a line visual for temperature by month", "intent": "create_chart"}
+{"text": "show spending as a bar graph", "intent": "create_chart"}
+{"text": "depict headcount per department in a chart", "intent": "create_chart"}
+{"text": "give me sales totals per region", "intent": "pivot_summary"}
+{"text": "show average order value for each store", "intent": "pivot_summary"}
+{"text": "cross-reference category against quarter with sums", "intent": "pivot_summary"}
+{"text": "summarise headcount grouped by office", "intent": "pivot_summary"}
+{"text": "produce a grouped total of expenses by team", "intent": "pivot_summary"}
+{"text": "total sales for each product category", "intent": "pivot_summary"}
+{"text": "break spending down by vendor", "intent": "pivot_summary"}
+{"text": "tabulate counts for each status", "intent": "pivot_summary"}
+{"text": "send this spreadsheet to my boss", "intent": "unknown"}
+{"text": "change the tab color to green", "intent": "unknown"}
+{"text": "remove all the empty rows", "intent": "unknown"}
+{"text": "calculate the median of this column", "intent": "unknown"}
+{"text": "make a copy of the workbook", "intent": "unknown"}
+{"text": "lock the file with a password", "intent": "unknown"}
+{"text": "translate the headers into French", "intent": "unknown"}
+{"text": "convert the whole thing to a PDF", "intent": "unknown"}

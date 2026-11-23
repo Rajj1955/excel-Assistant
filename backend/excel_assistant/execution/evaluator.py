@@ -1,0 +1,796 @@
+"""Independent, pandas-backed evaluation of validated operation plans.
+
+Execution never asks Excel to calculate anything. The plan is admitted through
+:func:`~excel_assistant.schemas.planning.require_validated_plan`, worksheet
+values come from the cached-value view of the source, and every scalar is
+wrapped in an :class:`~excel_assistant.schemas.execution.IndependentValue` that
+distinguishes numbers, NaN and Excel errors.
+
+The evaluator deliberately does not write to the workbook and does not import
+the NLU layer: the validated AST is its only instruction source.
+"""
+
+from __future__ import annotations
+
+import math
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from datetime import date, datetime, time
+from pathlib import Path
+from types import MappingProxyType
+from typing import Any
+
+import numpy as np
+import pandas as pd
+
+from excel_assistant.config import AppConfig
+from excel_assistant.errors import ExecutionError
+from excel_assistant.schemas.execution import IndependentValue
+from excel_assistant.schemas.nlu import AggregateFunction, ComparisonOperator, LogicalOperator
+from excel_assistant.schemas.plan import (
+    AggregateNode,
+    Condition,
+    EmitKind,
+    EmitNode,
+    FieldRef,
+    FilterGroup,
+    FilterNode,
+    ScanNode,
+    SortNode,
+    WriteNode,
+)
+from excel_assistant.schemas.planning import (
+    ValidatedPlan,
+    require_validation_issued_plan,
+    require_validated_plan,
+)
+from excel_assistant.schemas.workbook import ColumnMeta, ColumnType, WorkbookSchema
+from excel_assistant.workbook.source import WorkbookSource, open_workbook_source
+
+_EXCEL_ERRORS = frozenset(
+    {
+        "#NULL!",
+        "#DIV/0!",
+        "#VALUE!",
+        "#REF!",
+        "#NAME?",
+        "#NUM!",
+        "#N/A",
+        "#GETTING_DATA",
+        "#SPILL!",
+        "#CALC!",
+        "#FIELD!",
+        "#BLOCKED!",
+        "#CONNECT!",
+        "#BUSY!",
+        "#UNKNOWN!",
+    }
+)
+_RANGE_RE = re.compile(
+    r"^([A-Za-z]{1,3})([1-9][0-9]{0,6})(?::([A-Za-z]{1,3})([1-9][0-9]{0,6}))?$"
+)
+
+
+_CRITERIA_WILDCARDS = frozenset({"*", "?", "~"})
+_CRITERIA_OPERATOR_PREFIXES = ("<>", ">=", "<=", "=", "<", ">")
+
+
+def _has_excel_criteria_syntax(text: str) -> bool:
+    if any(char in text for char in _CRITERIA_WILDCARDS):
+        return True
+    return text.startswith(_CRITERIA_OPERATOR_PREFIXES)
+
+
+def _validate_text_criteria(condition: Condition, column: ColumnMeta) -> None:
+    if column.data_type is ColumnType.DATE:
+        return
+    for value in (condition.value, condition.upper_value, *condition.values):
+        if isinstance(value, str) and _has_excel_criteria_syntax(value):
+            raise ExecutionError(
+                f"text criterion {value!r} uses Excel wildcard or operator syntax "
+                "that cannot be evaluated consistently",
+                details={"field": condition.field.key, "value": value},
+            )
+
+
+def _excel_text_key(value: object) -> object:
+    return value.upper() if isinstance(value, str) else value
+
+
+def _excel_text_series(series: pd.Series) -> pd.Series:
+    return series.map(_excel_text_key)
+
+
+def _is_countable_number(value: object) -> bool:
+    """Excel COUNT counts numeric cells only, ignoring text, blanks and errors."""
+
+    if isinstance(value, (bool, np.bool_)):
+        return False
+    if isinstance(value, (datetime, date)):
+        # Excel stores dates as numeric serials, so COUNT includes them.
+        return True
+    if isinstance(value, (float, np.floating)):
+        return math.isfinite(float(value))
+    return isinstance(value, (int, np.integer))
+
+
+@dataclass(frozen=True)
+class EvaluationOutcome:
+    """Independent scalar, optional final table and per-node scalar results."""
+
+    value: IndependentValue
+    frame: Any | None
+    node_values: Mapping[str, IndependentValue]
+    warnings: tuple[str, ...]
+
+
+class _ScalarSignal(Exception):
+    """Internal early-exit carrying an errored independent scalar."""
+
+    def __init__(self, value: IndependentValue) -> None:
+        super().__init__(value.error or "independent evaluation stopped")
+        self.value = value
+
+
+@dataclass
+class _State:
+    schema: WorkbookSchema
+    config: AppConfig
+    frame: pd.DataFrame
+    labels: dict[str, str] = field(default_factory=dict)
+    columns: dict[str, ColumnMeta] = field(default_factory=dict)
+    node_values: dict[str, IndependentValue] = field(default_factory=dict)
+    frames: dict[str, pd.DataFrame] = field(default_factory=dict)
+    warnings: list[str] = field(default_factory=list)
+    previous_id: str | None = None
+
+
+def evaluate_plan(
+    plan: ValidatedPlan,
+    source: WorkbookSource,
+    schema: WorkbookSchema,
+    config: AppConfig,
+) -> EvaluationOutcome:
+    """Evaluate ``plan`` against cached worksheet values, independently of Excel."""
+
+    require_validated_plan(plan)
+    validated = require_validation_issued_plan(plan)
+    operation_plan = validated.plan
+    if not operation_plan.nodes:  # pragma: no cover - OperationPlan forbids this
+        raise ExecutionError("a validated plan has no nodes", details={"plan_id": validated.plan_id})
+
+    scan_node = operation_plan.nodes[0]
+    if not isinstance(scan_node, ScanNode):
+        raise ExecutionError(
+            "independent evaluation requires a validated plan starting with a scan node",
+            details={"node_id": scan_node.id},
+        )
+
+    frame, labels, columns, warnings = _build_scan_frame(source, schema, scan_node)
+    state = _State(
+        schema=schema,
+        config=config,
+        frame=frame,
+        labels=labels,
+        columns=columns,
+        warnings=list(warnings),
+    )
+
+    final_value: IndependentValue | None = None
+    final_frame: pd.DataFrame | None = None
+    try:
+        for node in operation_plan.nodes:
+            if isinstance(node, ScanNode):
+                state.frames[node.id] = state.frame
+            elif isinstance(node, FilterNode):
+                current = _source_frame(state, node.id, getattr(node, "source_node", None))
+                mask = _filter_mask(state, node, current)
+                state.frames[node.id] = current.loc[mask].reset_index(drop=True)
+            elif isinstance(node, AggregateNode):
+                current = _source_frame(state, node.id, getattr(node, "source_node", None))
+                state.node_values[node.id] = _aggregate(state, node, current)
+                # Aggregation produces a scalar but must not discard the table:
+                # later sort/filter keys still reference the scanned columns.
+                state.frames[node.id] = current
+            elif isinstance(node, SortNode):
+                current = _source_frame(state, node.id, getattr(node, "source_node", None))
+                state.frames[node.id] = _sort_frame(state, node, current)
+            elif isinstance(node, EmitNode):
+                source_id = node.source_node or state.previous_id
+                if source_id is None:
+                    raise ExecutionError(f"emit node {node.id!r} has no source", details={"node": node.id})
+                if node.kind is EmitKind.TABLE:
+                    table = state.frames.get(source_id)
+                    if table is None:
+                        raise ExecutionError(
+                            f"emit node {node.id!r} references {source_id!r}, which has no table",
+                            details={"node": node.id, "source": source_id},
+                        )
+                    final_value = IndependentValue(value=int(len(table)))
+                    final_frame = table
+                else:
+                    final_value = _scalar_for(state, node.id, source_id)
+                    final_frame = None
+                state.node_values[node.id] = final_value
+            elif isinstance(node, WriteNode):
+                source_id = node.source_node or state.previous_id
+                if source_id is None:
+                    raise ExecutionError(
+                        f"write node {node.id!r} has no source", details={"node": node.id}
+                    )
+                final_value = _scalar_for(state, node.id, source_id)
+                final_frame = None
+            else:  # pragma: no cover - schema discriminator limits node types
+                raise ExecutionError(
+                    f"unsupported execution node kind {getattr(node, 'node', type(node).__name__)!r}",
+                    details={"node": getattr(node, "id", None)},
+                )
+            state.previous_id = node.id
+    except _ScalarSignal as signal:
+        return EvaluationOutcome(
+            value=signal.value,
+            frame=None,
+            node_values=MappingProxyType(dict(state.node_values)),
+            warnings=tuple(state.warnings),
+        )
+
+    if final_value is None:  # pragma: no cover - validated plans always terminate
+        raise ExecutionError("the validated plan produced no terminal value")
+    return EvaluationOutcome(
+        value=final_value,
+        frame=final_frame,
+        node_values=MappingProxyType(dict(state.node_values)),
+        warnings=tuple(state.warnings),
+    )
+
+
+def evaluate_plan_from_path(
+    plan: ValidatedPlan,
+    path: str | Path,
+    schema: WorkbookSchema,
+    config: AppConfig,
+) -> EvaluationOutcome:
+    """Open ``path`` safely for reading, evaluate, and close both workbook views."""
+
+    require_validated_plan(plan)
+    require_validation_issued_plan(plan)
+    with open_workbook_source(path) as source:
+        return evaluate_plan(plan, source, schema, config)
+
+
+# -- worksheet frame construction ------------------------------------------
+
+
+def _parse_scan_range(value: str, *, node_id: str) -> tuple[int, int, int, int]:
+    """Return ``(min_col, min_row, max_col, max_row)`` with zero-based columns."""
+
+    match = _RANGE_RE.fullmatch(value.strip())
+    if match is None:
+        raise ExecutionError(
+            f"scan node {node_id!r} has an invalid data rectangle {value!r}",
+            details={"node": node_id, "cell_range": value},
+        )
+    start_col = _a1_column(match.group(1))
+    start_row = int(match.group(2))
+    if match.group(3) is None or match.group(4) is None:
+        return start_col, start_row, start_col, start_row
+    end_col = _a1_column(match.group(3))
+    end_row = int(match.group(4))
+    if end_col < start_col or end_row < start_row:
+        raise ExecutionError(
+            f"scan node {node_id!r} has inverted data rectangle {value!r}",
+            details={"node": node_id, "cell_range": value},
+        )
+    return start_col, start_row, end_col, end_row
+
+
+def _a1_column(letters: str) -> int:
+    result = 0
+    for char in letters.upper():
+        result = result * 26 + (ord(char) - ord("A") + 1)
+    return result - 1
+
+
+def _worksheet(source: WorkbookSource, requested: str) -> Any:
+    workbook = source.workbook_values
+    for title in workbook.sheetnames:
+        if title.casefold() == requested.casefold():
+            return workbook[title]
+    raise ExecutionError(
+        f"the cached-value view has no worksheet named {requested!r}",
+        details={"sheet": requested, "path": str(source.path)},
+    )
+
+
+def _build_scan_frame(
+    source: WorkbookSource,
+    schema: WorkbookSchema,
+    scan: ScanNode,
+) -> tuple[pd.DataFrame, dict[str, str], dict[str, ColumnMeta], list[str]]:
+    sheet_meta = schema.sheet(scan.sheet)
+    if sheet_meta is None:
+        raise ExecutionError(
+            f"scan node {scan.id!r} references sheet {scan.sheet!r}, which is not in the schema",
+            details={"node": scan.id, "sheet": scan.sheet},
+        )
+    worksheet = _worksheet(source, scan.sheet)
+    warnings: list[str] = []
+    header = sheet_meta.header_config
+    header_end = header.start_row + header.row_count - 1
+    data_start = header_end + 1
+
+    rows: range = range(0)
+    allowed_columns: tuple[int, int] | None = None
+    if scan.cell_range is not None:
+        min_col, min_row, max_col, max_row = _parse_scan_range(scan.cell_range, node_id=scan.id)
+        allowed_columns = (min_col, max_col)
+        if min_row <= header_end and max_row >= header.start_row:
+            warnings.append(
+                f"scan node {scan.id!r} data rectangle {scan.cell_range!r} overlaps "
+                f"configured header rows {header.start_row}-{header_end}; header rows excluded"
+            )
+            min_row = max(min_row, data_start)
+            if min_row > max_row:
+                raise ExecutionError(
+                    f"scan node {scan.id!r} data rectangle {scan.cell_range!r} has "
+                    "no data rows after header clipping",
+                    details={"node": scan.id, "cell_range": scan.cell_range},
+                )
+        if min_row <= max_row:
+            rows = range(min_row, max_row + 1)
+    elif sheet_meta.row_count:
+        rows = range(data_start, data_start + sheet_meta.row_count)
+
+    selected = [
+        column
+        for column in sheet_meta.columns
+        if allowed_columns is None
+        or allowed_columns[0] <= column.index <= allowed_columns[1]
+    ]
+    labels: dict[str, str] = {}
+    used: set[str] = set()
+    ordered_labels: list[str] = []
+    for column in selected:
+        label = column.header_original.strip() or column.key
+        if label in used:
+            label = column.key
+        while label in used:
+            label = f"{label}_"
+        used.add(label)
+        labels[column.key] = label
+        ordered_labels.append(label)
+
+    records: list[dict[str, Any]] = []
+    for row_number in rows:
+        record: dict[str, Any] = {}
+        for column in selected:
+            # None from the data_only view is kept as a null/NaN cell; it is
+            # never replaced by zero.
+            record[labels[column.key]] = worksheet.cell(
+                row=row_number, column=column.index + 1
+            ).value
+        records.append(record)
+
+    frame = pd.DataFrame.from_records(records, columns=ordered_labels)
+    return (
+        frame,
+        labels,
+        {column.key: column for column in selected},
+        warnings,
+    )
+
+
+# -- independent scalar helpers --------------------------------------------
+
+
+def _is_excel_error(value: object) -> bool:
+    return isinstance(value, str) and value.strip().upper() in _EXCEL_ERRORS
+
+
+def _to_independent(value: object) -> IndependentValue:
+    if _is_excel_error(value):
+        return IndependentValue(error=str(value).strip().upper())
+    if value is None or value is pd.NA:
+        return IndependentValue(is_nan=True)
+    if isinstance(value, (float, np.floating)):
+        number = float(value)
+        return IndependentValue(is_nan=True) if math.isnan(number) else IndependentValue(value=number)
+    if isinstance(value, (bool, np.bool_)):
+        return IndependentValue(value=bool(value))
+    if isinstance(value, (int, np.integer)):
+        return IndependentValue(value=int(value))
+    if isinstance(value, (datetime, date)):
+        return IndependentValue(value=value.isoformat())
+    if isinstance(value, str):
+        return IndependentValue(value=value)
+    raise ExecutionError(
+        f"cannot represent value of type {type(value).__name__} independently",
+        details={"value_type": type(value).__name__},
+    )
+
+
+def _parse_iso_date(value: str) -> datetime:
+    text = value.strip()
+    try:
+        if "T" in text or " " in text:
+            return datetime.fromisoformat(text)
+        return datetime.combine(date.fromisoformat(text), time.min)
+    except ValueError as exc:
+        raise ExecutionError(
+            f"invalid ISO date literal {value!r} for a DATE field",
+            details={"value": value},
+        ) from exc
+
+
+def _normalize_date_series(series: pd.Series) -> pd.Series:
+    def convert(value: object) -> object:
+        if isinstance(value, datetime):
+            return value
+        if isinstance(value, date):
+            return datetime.combine(value, time.min)
+        return value
+
+    return series.map(convert)
+
+
+def _numeric_series(series: pd.Series, *, field_key: str) -> pd.Series:
+    numeric = pd.to_numeric(series, errors="coerce")
+    invalid = series.notna() & numeric.isna() & ~series.map(_is_excel_error)
+    if bool(invalid.any()):
+        raise ExecutionError(
+            f"field {field_key!r} has non-numeric values where a number is required",
+            details={"field": field_key},
+        )
+    return numeric.astype(float)
+
+
+def _first_error(series: pd.Series) -> str | None:
+    for value in series:
+        if _is_excel_error(value):
+            return str(value).strip().upper()
+    return None
+
+
+def _aggregate(state: _State, node: AggregateNode, frame: pd.DataFrame) -> IndependentValue:
+    if node.field is None:
+        if node.function is not AggregateFunction.COUNT:
+            raise ExecutionError(
+                f"aggregate node {node.id!r} has no target field",
+                details={"node": node.id},
+            )
+        return IndependentValue(
+            value=int(
+                sum(
+                    frame[label].map(_is_countable_number).sum()
+                    for label in frame.columns
+                )
+            )
+        )
+
+    column, label = _resolve_field(state, node.field, node.id)
+    series = frame[label]
+    if node.function is AggregateFunction.COUNT:
+        return IndependentValue(
+            value=int(series.map(_is_countable_number).sum())
+        )
+
+    error = _first_error(series)
+    if error is not None:
+        return IndependentValue(error=error)
+
+    numeric = _numeric_series(series, field_key=node.field.key).dropna()
+    if node.function is AggregateFunction.SUM:
+        return _to_independent(0 if numeric.empty else float(numeric.sum()))
+    if numeric.empty:
+        return IndependentValue(is_nan=True)
+    if node.function is AggregateFunction.AVERAGE:
+        return _to_independent(float(numeric.mean()))
+    if node.function is AggregateFunction.MIN:
+        return _to_independent(float(numeric.min()))
+    if node.function is AggregateFunction.MAX:
+        return _to_independent(float(numeric.max()))
+    raise ExecutionError(
+        f"unsupported aggregate function {node.function.value!r}",
+        details={"node": node.id, "function": node.function.value},
+    )
+
+
+def _sort_frame(state: _State, node: SortNode, frame: pd.DataFrame) -> pd.DataFrame:
+    by: list[str] = []
+    ascending: list[bool] = []
+    for key in node.keys:
+        _, label = _resolve_field(state, key.field, node.id)
+        by.append(label)
+        ascending.append(bool(key.ascending))
+    result = frame.sort_values(by=by, ascending=ascending, kind="stable")
+    if node.limit is not None:
+        result = result.head(node.limit)
+    return result.reset_index(drop=True)
+
+
+# -- filters ----------------------------------------------------------------
+
+
+def _source_frame(state: _State, node_id: str, source_id: str | None) -> pd.DataFrame:
+    resolved = source_id or state.previous_id
+    if resolved is None:
+        raise ExecutionError(f"node {node_id!r} has no tabular source", details={"node": node_id})
+    frame = state.frames.get(resolved)
+    if frame is None:
+        raise ExecutionError(
+            f"node {node_id!r} references {resolved!r}, which has no tabular result",
+            details={"node": node_id, "source": resolved},
+        )
+    return frame
+
+
+def _scalar_for(state: _State, node_id: str, source_id: str) -> IndependentValue:
+    value = state.node_values.get(source_id)
+    if value is None:
+        raise ExecutionError(
+            f"node {node_id!r} references {source_id!r}, which has no scalar result",
+            details={"node": node_id, "source": source_id},
+        )
+    return value
+
+
+def _resolve_field(state: _State, field: FieldRef, node_id: str) -> tuple[ColumnMeta, str]:
+    column = state.columns.get(field.key)
+    if column is None:
+        raise ExecutionError(
+            f"node {node_id!r} references field {field.key!r}, which is not in the scan rectangle",
+            details={"node": node_id, "field": field.key},
+        )
+    if column.sheet != field.sheet:
+        raise ExecutionError(
+            f"field {field.key!r} declares sheet {field.sheet!r} but the scan uses "
+            f"{column.sheet!r}",
+            details={"node": node_id, "field": field.key},
+        )
+    label = state.labels.get(field.key)
+    if label is None:  # pragma: no cover - labels mirror selected columns
+        raise ExecutionError(
+            f"field {field.key!r} has no column label",
+            details={"node": node_id, "field": field.key},
+        )
+    return column, label
+
+
+def _filter_mask(state: _State, node: FilterNode, frame: pd.DataFrame) -> pd.Series:
+    if node.condition_tree is not None:
+        return _group_mask(state, node.condition_tree, node.id, frame)
+    result: pd.Series | None = None
+    for condition in node.conditions:
+        current = _condition_mask(state, condition, node.id, frame)
+        if result is None:
+            result = current
+        elif node.combine is LogicalOperator.OR:
+            result = result | current
+        else:
+            result = result & current
+    if result is None:  # pragma: no cover - FilterNode requires one representation
+        raise ExecutionError(
+            f"filter node {node.id!r} has no conditions", details={"node": node.id}
+        )
+    return result
+
+
+def _group_mask(
+    state: _State,
+    group: FilterGroup,
+    node_id: str,
+    frame: pd.DataFrame,
+) -> pd.Series:
+    result: pd.Series | None = None
+    for child in group.conditions:
+        current = (
+            _condition_mask(state, child, node_id, frame)
+            if isinstance(child, Condition)
+            else _group_mask(state, child, node_id, frame)
+        )
+        if result is None:
+            result = current
+        elif group.operator is LogicalOperator.OR:
+            result = result | current
+        else:
+            result = result & current
+    if result is None:  # pragma: no cover - FilterGroup requires a child
+        raise ExecutionError(f"empty filter group in node {node_id!r}", details={"node": node_id})
+    return ~result if group.negated else result
+
+
+def _condition_mask(
+    state: _State,
+    condition: Condition,
+    node_id: str,
+    frame: pd.DataFrame,
+) -> pd.Series:
+    column, label = _resolve_field(state, condition.field, node_id)
+    _validate_text_criteria(condition, column)
+    series = frame[label]
+
+    if condition.reference_node is not None:
+        reference = state.node_values.get(condition.reference_node)
+        if reference is None:
+            raise ExecutionError(
+                f"condition in node {node_id!r} references {condition.reference_node!r}, "
+                "which has no scalar result",
+                details={"node": node_id, "reference": condition.reference_node},
+            )
+        if reference.error is not None:
+            raise ExecutionError(
+                f"condition in node {node_id!r} references errored aggregate "
+                f"{condition.reference_node!r} ({reference.error})",
+                details={"node": node_id, "reference": condition.reference_node},
+            )
+        if reference.is_nan or reference.value is None:
+            raise ExecutionError(
+                f"condition in node {node_id!r} references undefined aggregate "
+                f"{condition.reference_node!r}",
+                details={"node": node_id, "reference": condition.reference_node},
+            )
+        if isinstance(reference.value, bool) or not isinstance(reference.value, (int, float)):
+            raise ExecutionError(
+                f"aggregate reference {condition.reference_node!r} is not numeric",
+                details={"node": node_id, "reference": condition.reference_node},
+            )
+        return _compare_numeric(state, condition, series, float(reference.value))
+
+    if column.data_type is ColumnType.DATE:
+        return _compare_dates(condition, _normalize_date_series(series))
+    if column.data_type is ColumnType.NUMERIC:
+        if isinstance(condition.value, (int, float)) and not isinstance(condition.value, bool):
+            return _compare_numeric(state, condition, series, float(condition.value))
+        if condition.operator in (ComparisonOperator.IN, ComparisonOperator.NOT_IN):
+            numeric_values = [
+                float(item)
+                for item in condition.values
+                if isinstance(item, (int, float)) and not isinstance(item, bool)
+            ]
+            if len(numeric_values) == len(condition.values):
+                return _compare_numeric_set(state, condition, series, numeric_values)
+
+    return _compare_literal(condition, series)
+
+
+def _valid_numeric_mask(series: pd.Series) -> tuple[pd.Series, pd.Series]:
+    numeric = pd.to_numeric(series, errors="coerce")
+    valid = numeric.notna() & series.notna() & ~series.map(_is_excel_error)
+    return valid, numeric.astype(float)
+
+
+def _compare_numeric(
+    state: _State,
+    condition: Condition,
+    series: pd.Series,
+    value: float,
+) -> pd.Series:
+    valid, numeric = _valid_numeric_mask(series)
+    non_error = ~series.map(_is_excel_error)
+    operator = condition.operator
+    if operator is ComparisonOperator.EQ:
+        result = numeric == value
+    elif operator is ComparisonOperator.NEQ:
+        # Excel "<>x" is true for blank and non-numeric cells too.
+        return (numeric != value) & non_error
+    elif operator is ComparisonOperator.GT:
+        result = numeric > value
+    elif operator is ComparisonOperator.GTE:
+        result = numeric >= value
+    elif operator is ComparisonOperator.LT:
+        result = numeric < value
+    elif operator is ComparisonOperator.LTE:
+        result = numeric <= value
+    elif operator is ComparisonOperator.BETWEEN:
+        upper = condition.upper_value
+        if not isinstance(upper, (int, float)) or isinstance(upper, bool):
+            raise ExecutionError(
+                f"BETWEEN upper bound for {condition.field.key!r} is not numeric",
+                details={"field": condition.field.key},
+            )
+        result = (numeric >= value) & (numeric <= float(upper))
+    else:
+        raise ExecutionError(
+            f"operator {operator.value!r} is not valid for a numeric field",
+            details={"field": condition.field.key, "operator": operator.value},
+        )
+    return result & valid
+
+
+def _compare_numeric_set(
+    state: _State,
+    condition: Condition,
+    series: pd.Series,
+    values: list[float],
+) -> pd.Series:
+    valid, numeric = _valid_numeric_mask(series)
+    non_error = ~series.map(_is_excel_error)
+    matches = numeric.isin(values)
+    if condition.operator is ComparisonOperator.NOT_IN:
+        return non_error & ~matches
+    return valid & matches
+
+
+def _compare_dates(condition: Condition, series: pd.Series) -> pd.Series:
+    non_error = ~series.map(_is_excel_error)
+    valid = series.notna() & non_error
+    if condition.operator is ComparisonOperator.IN or condition.operator is ComparisonOperator.NOT_IN:
+        values = [_parse_iso_date(str(item)) for item in condition.values]
+        matches = series.isin(values)
+        if condition.operator is ComparisonOperator.NOT_IN:
+            return non_error & ~matches
+        return valid & matches
+    if condition.value is None:
+        raise ExecutionError(
+            f"date condition on {condition.field.key!r} has no value",
+            details={"field": condition.field.key},
+        )
+    value = _parse_iso_date(str(condition.value))
+    operator = condition.operator
+    if operator is ComparisonOperator.EQ:
+        result = series == value
+    elif operator is ComparisonOperator.NEQ:
+        return (series != value) & non_error
+    elif operator is ComparisonOperator.GT:
+        result = series > value
+    elif operator is ComparisonOperator.GTE:
+        result = series >= value
+    elif operator is ComparisonOperator.LT:
+        result = series < value
+    elif operator is ComparisonOperator.LTE:
+        result = series <= value
+    elif operator is ComparisonOperator.BETWEEN:
+        if condition.upper_value is None:
+            raise ExecutionError(
+                f"BETWEEN condition on {condition.field.key!r} has no upper bound",
+                details={"field": condition.field.key},
+            )
+        upper = _parse_iso_date(str(condition.upper_value))
+        result = (series >= value) & (series <= upper)
+    else:  # pragma: no cover - planner never emits other operators for DATE
+        raise ExecutionError(
+            f"operator {operator.value!r} is not valid for a DATE field",
+            details={"field": condition.field.key, "operator": operator.value},
+        )
+    return result & valid
+
+
+def _compare_literal(condition: Condition, series: pd.Series) -> pd.Series:
+    folded = _excel_text_series(series)
+    non_error = ~series.map(_is_excel_error)
+    valid = series.notna() & non_error
+    operator = condition.operator
+    if operator is ComparisonOperator.IN or operator is ComparisonOperator.NOT_IN:
+        values = [_excel_text_key(item) for item in condition.values]
+        matches = folded.isin(values)
+        if operator is ComparisonOperator.NOT_IN:
+            return non_error & ~matches
+        return valid & matches
+    if condition.value is None:
+        raise ExecutionError(
+            f"condition on {condition.field.key!r} has no value",
+            details={"field": condition.field.key},
+        )
+    value = _excel_text_key(condition.value)
+    if operator is ComparisonOperator.EQ:
+        result = folded == value
+    elif operator is ComparisonOperator.NEQ:
+        return (folded != value) & non_error
+    elif operator is ComparisonOperator.BETWEEN:
+        if condition.upper_value is None:
+            raise ExecutionError(
+                f"BETWEEN condition on {condition.field.key!r} has no upper bound",
+                details={"field": condition.field.key},
+            )
+        upper = _excel_text_key(condition.upper_value)
+        result = (folded >= value) & (folded <= upper)
+    else:
+        raise ExecutionError(
+            f"operator {operator.value!r} cannot be evaluated for this field type",
+            details={"field": condition.field.key, "operator": operator.value},
+        )
+    return result & valid
+
+
+__all__ = ["EvaluationOutcome", "evaluate_plan", "evaluate_plan_from_path"]

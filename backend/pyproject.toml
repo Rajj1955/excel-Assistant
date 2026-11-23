@@ -1,0 +1,47 @@
+[build-system]
+requires = ["setuptools>=69", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "excel-assistant"
+version = "0.1.0"
+description = "Offline-capable natural-language assistant for Excel workbooks"
+requires-python = ">=3.12"
+dependencies = [
+    "pandas>=2.2",
+    "numpy>=1.26",
+    "openpyxl>=3.1",
+    "scikit-learn>=1.5",
+    "joblib>=1.4",
+    "pydantic>=2.7,<3",
+]
+
+[project.optional-dependencies]
+nlp = [
+    "spacy>=3.8,<4",
+    "sentence-transformers>=3.0,<6",
+    "rapidfuzz>=3.9",
+]
+ui = [
+    "streamlit>=1.40",
+]
+dev = [
+    "pytest>=8.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["excel_assistant*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-q"
+markers = [
+    "unit: fast isolated tests",
+    "integration: cross-module tests",
+    "e2e: end-to-end workbook journeys",
+    "performance: latency and memory budgets",
+    "architecture: structural import and packaging guards",
+    "requires_models: needs locally provisioned spaCy / sentence-transformers models",
+]

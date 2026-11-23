@@ -1,0 +1,450 @@
+{"text": "what is the total salary", "intent": "aggregate"}
+{"text": "sum revenue", "intent": "aggregate"}
+{"text": "add up quantity", "intent": "aggregate"}
+{"text": "calculate the sum of price", "intent": "aggregate"}
+{"text": "what is the average amount", "intent": "aggregate"}
+{"text": "mean score", "intent": "aggregate"}
+{"text": "average cost for active quarter", "intent": "aggregate"}
+{"text": "count of bonus", "intent": "aggregate"}
+{"text": "how many customers", "intent": "aggregate"}
+{"text": "minimum salary", "intent": "aggregate"}
+{"text": "maximum revenue", "intent": "aggregate"}
+{"text": "total quantity where product is Finance", "intent": "aggregate"}
+{"text": "sum of price for North manager", "intent": "aggregate"}
+{"text": "average amount in the Customers sheet", "intent": "aggregate"}
+{"text": "how many employees have score above 25000", "intent": "aggregate"}
+{"text": "what is the highest cost", "intent": "aggregate"}
+{"text": "give me the total number of products", "intent": "aggregate"}
+{"text": "what is the lowest sales", "intent": "aggregate"}
+{"text": "compute the average salary", "intent": "aggregate"}
+{"text": "total number of records", "intent": "aggregate"}
+{"text": "count items where quarter is North", "intent": "aggregate"}
+{"text": "add up all price values", "intent": "aggregate"}
+{"text": "what is the sum of amount for active", "intent": "aggregate"}
+{"text": "average score across all rows", "intent": "aggregate"}
+{"text": "what is the total cost", "intent": "aggregate"}
+{"text": "sum bonus", "intent": "aggregate"}
+{"text": "add up sales", "intent": "aggregate"}
+{"text": "calculate the sum of salary", "intent": "aggregate"}
+{"text": "what is the average revenue", "intent": "aggregate"}
+{"text": "mean quantity", "intent": "aggregate"}
+{"text": "average price for active category", "intent": "aggregate"}
+{"text": "count of amount", "intent": "aggregate"}
+{"text": "how many rows", "intent": "aggregate"}
+{"text": "minimum cost", "intent": "aggregate"}
+{"text": "maximum bonus", "intent": "aggregate"}
+{"text": "total sales where department is Finance", "intent": "aggregate"}
+{"text": "sum of salary for North region", "intent": "aggregate"}
+{"text": "average revenue in the Q1 Data sheet", "intent": "aggregate"}
+{"text": "how many orders have quantity above 25000", "intent": "aggregate"}
+{"text": "what is the highest price", "intent": "aggregate"}
+{"text": "give me the total number of records", "intent": "aggregate"}
+{"text": "what is the lowest score", "intent": "aggregate"}
+{"text": "compute the average cost", "intent": "aggregate"}
+{"text": "total number of customers", "intent": "aggregate"}
+{"text": "count products where category is North", "intent": "aggregate"}
+{"text": "add up all salary values", "intent": "aggregate"}
+{"text": "what is the sum of revenue for active", "intent": "aggregate"}
+{"text": "average quantity across all rows", "intent": "aggregate"}
+{"text": "what is the total price", "intent": "aggregate"}
+{"text": "sum amount", "intent": "aggregate"}
+{"text": "show employees where department is IT", "intent": "filter_rows"}
+{"text": "list all customers with revenue greater than 10000", "intent": "filter_rows"}
+{"text": "find rows where category is not Sales", "intent": "filter_rows"}
+{"text": "filter orders for Finance status", "intent": "filter_rows"}
+{"text": "show rows earning more than 500", "intent": "filter_rows"}
+{"text": "get records in South", "intent": "filter_rows"}
+{"text": "display items whose cost is below 50000", "intent": "filter_rows"}
+{"text": "which employees have bonus over 10000", "intent": "filter_rows"}
+{"text": "show customers except IT", "intent": "filter_rows"}
+{"text": "show products excluding HR", "intent": "filter_rows"}
+{"text": "employees who are not in Sales", "intent": "filter_rows"}
+{"text": "staff without a manager", "intent": "filter_rows"}
+{"text": "customers with no manager", "intent": "filter_rows"}
+{"text": "show active items with amount at least 10000", "intent": "filter_rows"}
+{"text": "find records where status is active and region is active", "intent": "filter_rows"}
+{"text": "show rows between 100000 and 80000 in cost", "intent": "filter_rows"}
+{"text": "filter out IT category", "intent": "filter_rows"}
+{"text": "show me all orders not in HR", "intent": "filter_rows"}
+{"text": "which rows are based in Sales", "intent": "filter_rows"}
+{"text": "list products that are discontinued", "intent": "filter_rows"}
+{"text": "show items with quantity less than 25000", "intent": "filter_rows"}
+{"text": "find employees where department equals South", "intent": "filter_rows"}
+{"text": "display rows where region contains active", "intent": "filter_rows"}
+{"text": "show all products without a category", "intent": "filter_rows"}
+{"text": "show orders where status is IT", "intent": "filter_rows"}
+{"text": "list all rows with bonus greater than 10000", "intent": "filter_rows"}
+{"text": "find rows where manager is not Sales", "intent": "filter_rows"}
+{"text": "filter items for Finance quarter", "intent": "filter_rows"}
+{"text": "show employees earning more than 500", "intent": "filter_rows"}
+{"text": "get customers in South", "intent": "filter_rows"}
+{"text": "display products whose price is below 50000", "intent": "filter_rows"}
+{"text": "which orders have amount over 10000", "intent": "filter_rows"}
+{"text": "show rows except IT", "intent": "filter_rows"}
+{"text": "show records excluding HR", "intent": "filter_rows"}
+{"text": "customers with no region", "intent": "filter_rows"}
+{"text": "show active products with revenue at least 10000", "intent": "filter_rows"}
+{"text": "show rows between 100000 and 80000 in price", "intent": "filter_rows"}
+{"text": "filter out IT manager", "intent": "filter_rows"}
+{"text": "show me all items not in HR", "intent": "filter_rows"}
+{"text": "which employees are based in Sales", "intent": "filter_rows"}
+{"text": "show products with sales less than 25000", "intent": "filter_rows"}
+{"text": "find orders where status equals South", "intent": "filter_rows"}
+{"text": "display rows where product contains active", "intent": "filter_rows"}
+{"text": "show all records without a manager", "intent": "filter_rows"}
+{"text": "show items where quarter is IT", "intent": "filter_rows"}
+{"text": "list all employees with amount greater than 10000", "intent": "filter_rows"}
+{"text": "find rows where region is not Sales", "intent": "filter_rows"}
+{"text": "filter products for Finance category", "intent": "filter_rows"}
+{"text": "show orders earning more than 500", "intent": "filter_rows"}
+{"text": "get rows in South", "intent": "filter_rows"}
+{"text": "sort employees by salary ascending", "intent": "sort_rows"}
+{"text": "order customers by revenue descending", "intent": "sort_rows"}
+{"text": "arrange rows by quantity", "intent": "sort_rows"}
+{"text": "rank orders by price", "intent": "sort_rows"}
+{"text": "show top 500 rows by amount", "intent": "sort_rows"}
+{"text": "bottom 1200 records by score", "intent": "sort_rows"}
+{"text": "first 50000 rows sorted by cost", "intent": "sort_rows"}
+{"text": "last 10000 employees ordered by bonus", "intent": "sort_rows"}
+{"text": "employees with the highest sales", "intent": "sort_rows"}
+{"text": "which employee has the lowest salary", "intent": "sort_rows"}
+{"text": "sort the data by status then by revenue descending", "intent": "sort_rows"}
+{"text": "order results by quantity from highest to lowest", "intent": "sort_rows"}
+{"text": "list records in descending order of price", "intent": "sort_rows"}
+{"text": "show items sorted by quarter", "intent": "sort_rows"}
+{"text": "top 25000 performers by score", "intent": "sort_rows"}
+{"text": "sort customers from lowest to highest cost", "intent": "sort_rows"}
+{"text": "reorder products by bonus descending", "intent": "sort_rows"}
+{"text": "show the 1200 oldest employees", "intent": "sort_rows"}
+{"text": "sort by product and then salary", "intent": "sort_rows"}
+{"text": "rank the records from best to worst revenue", "intent": "sort_rows"}
+{"text": "display items in ascending quantity order", "intent": "sort_rows"}
+{"text": "order the rows by price", "intent": "sort_rows"}
+{"text": "show the top rows by amount", "intent": "sort_rows"}
+{"text": "sort products by score ascending", "intent": "sort_rows"}
+{"text": "order orders by cost descending", "intent": "sort_rows"}
+{"text": "arrange rows by bonus", "intent": "sort_rows"}
+{"text": "rank records by sales", "intent": "sort_rows"}
+{"text": "show top 100000 items by salary", "intent": "sort_rows"}
+{"text": "bottom 500 employees by revenue", "intent": "sort_rows"}
+{"text": "first 1200 rows sorted by quantity", "intent": "sort_rows"}
+{"text": "last 50000 products ordered by price", "intent": "sort_rows"}
+{"text": "employees with the highest amount", "intent": "sort_rows"}
+{"text": "which employee has the lowest score", "intent": "sort_rows"}
+{"text": "sort the data by manager then by cost descending", "intent": "sort_rows"}
+{"text": "order results by bonus from highest to lowest", "intent": "sort_rows"}
+{"text": "list employees in descending order of sales", "intent": "sort_rows"}
+{"text": "show customers sorted by region", "intent": "sort_rows"}
+{"text": "top 10000 performers by revenue", "intent": "sort_rows"}
+{"text": "sort orders from lowest to highest quantity", "intent": "sort_rows"}
+{"text": "reorder rows by price descending", "intent": "sort_rows"}
+{"text": "show the 500 oldest employees", "intent": "sort_rows"}
+{"text": "sort by quarter and then score", "intent": "sort_rows"}
+{"text": "rank the employees from best to worst cost", "intent": "sort_rows"}
+{"text": "display customers in ascending bonus order", "intent": "sort_rows"}
+{"text": "order the rows by sales", "intent": "sort_rows"}
+{"text": "show the top rows by salary", "intent": "sort_rows"}
+{"text": "sort rows by revenue ascending", "intent": "sort_rows"}
+{"text": "order records by quantity descending", "intent": "sort_rows"}
+{"text": "arrange rows by price", "intent": "sort_rows"}
+{"text": "rank employees by amount", "intent": "sort_rows"}
+{"text": "write a formula in B2 that sums salary", "intent": "formula_write"}
+{"text": "insert a SUM formula into D10", "intent": "formula_write"}
+{"text": "add a formula to calculate the average quantity in F3", "intent": "formula_write"}
+{"text": "put a formula in H5 to count orders", "intent": "formula_write"}
+{"text": "create a lookup formula in C7", "intent": "formula_write"}
+{"text": "enter an IF formula in E2", "intent": "formula_write"}
+{"text": "write the formula =SUM(B2:B10) in B2", "intent": "formula_write"}
+{"text": "add a formula to column E", "intent": "formula_write"}
+{"text": "generate a formula for total sales", "intent": "formula_write"}
+{"text": "write a formula that subtracts H5 from H5", "intent": "formula_write"}
+{"text": "insert a formula in the Employees sheet", "intent": "formula_write"}
+{"text": "use a formula to sum this column", "intent": "formula_write"}
+{"text": "place a MAX formula in B2", "intent": "formula_write"}
+{"text": "the formula in D10 should average amount", "intent": "formula_write"}
+{"text": "how do I write a formula for score", "intent": "formula_write"}
+{"text": "create an Excel formula that counts non-empty cells", "intent": "formula_write"}
+{"text": "write a formula to add bonus and revenue", "intent": "formula_write"}
+{"text": "put a MIN formula in E2", "intent": "formula_write"}
+{"text": "add a COUNTA formula in B2", "intent": "formula_write"}
+{"text": "write an INDEX MATCH formula in D10", "intent": "formula_write"}
+{"text": "insert a formula to multiply quantity by 2", "intent": "formula_write"}
+{"text": "create a nested IF formula for department", "intent": "formula_write"}
+{"text": "write a ROUND formula around the amount total", "intent": "formula_write"}
+{"text": "add a VLOOKUP formula in E2", "intent": "formula_write"}
+{"text": "write a formula in B2 that sums cost", "intent": "formula_write"}
+{"text": "add a formula to calculate the average sales in F3", "intent": "formula_write"}
+{"text": "put a formula in H5 to count items", "intent": "formula_write"}
+{"text": "generate a formula for total score", "intent": "formula_write"}
+{"text": "insert a formula in the Orders sheet", "intent": "formula_write"}
+{"text": "the formula in D10 should average revenue", "intent": "formula_write"}
+{"text": "how do I write a formula for quantity", "intent": "formula_write"}
+{"text": "write a formula to add amount and cost", "intent": "formula_write"}
+{"text": "insert a formula to multiply sales by 2", "intent": "formula_write"}
+{"text": "create a nested IF formula for status", "intent": "formula_write"}
+{"text": "write a ROUND formula around the revenue total", "intent": "formula_write"}
+{"text": "write a formula in B2 that sums price", "intent": "formula_write"}
+{"text": "add a formula to calculate the average score in F3", "intent": "formula_write"}
+{"text": "put a formula in H5 to count products", "intent": "formula_write"}
+{"text": "generate a formula for total quantity", "intent": "formula_write"}
+{"text": "insert a formula in the Customers sheet", "intent": "formula_write"}
+{"text": "the formula in D10 should average bonus", "intent": "formula_write"}
+{"text": "how do I write a formula for sales", "intent": "formula_write"}
+{"text": "write a formula to add revenue and price", "intent": "formula_write"}
+{"text": "insert a formula to multiply score by 2", "intent": "formula_write"}
+{"text": "create a nested IF formula for quarter", "intent": "formula_write"}
+{"text": "write a ROUND formula around the bonus total", "intent": "formula_write"}
+{"text": "put a formula in H5 to count records", "intent": "formula_write"}
+{"text": "insert a formula in the Q1 Data sheet", "intent": "formula_write"}
+{"text": "write a formula to add bonus and score", "intent": "formula_write"}
+{"text": "create a nested IF formula for category", "intent": "formula_write"}
+{"text": "which columns are in the sheet", "intent": "schema_query"}
+{"text": "what columns does the workbook have", "intent": "schema_query"}
+{"text": "list the sheets", "intent": "schema_query"}
+{"text": "what worksheets are there", "intent": "schema_query"}
+{"text": "show the schema", "intent": "schema_query"}
+{"text": "describe the workbook structure", "intent": "schema_query"}
+{"text": "how many rows are in the sheet", "intent": "schema_query"}
+{"text": "how many columns does Q1 Data have", "intent": "schema_query"}
+{"text": "what is the layout of this workbook", "intent": "schema_query"}
+{"text": "list all field names", "intent": "schema_query"}
+{"text": "tell me the headers in Employees", "intent": "schema_query"}
+{"text": "which sheet contains quantity", "intent": "schema_query"}
+{"text": "what data is in the workbook", "intent": "schema_query"}
+{"text": "show sheet names", "intent": "schema_query"}
+{"text": "does the workbook have a department column", "intent": "schema_query"}
+{"text": "what type is the region column", "intent": "schema_query"}
+{"text": "which columns are numeric", "intent": "schema_query"}
+{"text": "how many sheets are in the file", "intent": "schema_query"}
+{"text": "list columns in Customers", "intent": "schema_query"}
+{"text": "show me the fields available", "intent": "schema_query"}
+{"text": "what is the name of the first sheet", "intent": "schema_query"}
+{"text": "are there hidden sheets", "intent": "schema_query"}
+{"text": "what is the header row", "intent": "schema_query"}
+{"text": "which columns contain text", "intent": "schema_query"}
+{"text": "how many columns does Sales have", "intent": "schema_query"}
+{"text": "tell me the headers in Orders", "intent": "schema_query"}
+{"text": "which sheet contains sales", "intent": "schema_query"}
+{"text": "does the workbook have a status column", "intent": "schema_query"}
+{"text": "what type is the product column", "intent": "schema_query"}
+{"text": "list columns in Q1 Data", "intent": "schema_query"}
+{"text": "how many columns does Employees have", "intent": "schema_query"}
+{"text": "tell me the headers in Customers", "intent": "schema_query"}
+{"text": "which sheet contains score", "intent": "schema_query"}
+{"text": "does the workbook have a quarter column", "intent": "schema_query"}
+{"text": "what type is the department column", "intent": "schema_query"}
+{"text": "list columns in Sales", "intent": "schema_query"}
+{"text": "how many columns does Orders have", "intent": "schema_query"}
+{"text": "tell me the headers in Q1 Data", "intent": "schema_query"}
+{"text": "does the workbook have a category column", "intent": "schema_query"}
+{"text": "what type is the status column", "intent": "schema_query"}
+{"text": "list columns in Employees", "intent": "schema_query"}
+{"text": "how many columns does Customers have", "intent": "schema_query"}
+{"text": "tell me the headers in Sales", "intent": "schema_query"}
+{"text": "does the workbook have a manager column", "intent": "schema_query"}
+{"text": "what type is the quarter column", "intent": "schema_query"}
+{"text": "list columns in Orders", "intent": "schema_query"}
+{"text": "does the workbook have a region column", "intent": "schema_query"}
+{"text": "what type is the category column", "intent": "schema_query"}
+{"text": "does the workbook have a product column", "intent": "schema_query"}
+{"text": "what type is the manager column", "intent": "schema_query"}
+{"text": "vlookup salary from the Employees sheet", "intent": "lookup"}
+{"text": "lookup the revenue for HR", "intent": "lookup"}
+{"text": "use xlookup to find quantity for Sales", "intent": "lookup"}
+{"text": "find the price of Finance using vlookup", "intent": "lookup"}
+{"text": "index match amount for North", "intent": "lookup"}
+{"text": "get score from Employees where id is 1200", "intent": "lookup"}
+{"text": "look up active in the Sales table", "intent": "lookup"}
+{"text": "return the bonus for employee Rina", "intent": "lookup"}
+{"text": "vlookup employee name by id", "intent": "lookup"}
+{"text": "match HR and return salary", "intent": "lookup"}
+{"text": "cross reference Employees and Sales", "intent": "lookup"}
+{"text": "pull quantity from another sheet", "intent": "lookup"}
+{"text": "find the matching record for North", "intent": "lookup"}
+{"text": "lookup value in a table", "intent": "lookup"}
+{"text": "join Orders with Sales on id", "intent": "lookup"}
+{"text": "combine rows from two sheets", "intent": "lookup"}
+{"text": "merge customer data with orders", "intent": "lookup"}
+{"text": "look up the price for product HR", "intent": "lookup"}
+{"text": "find the department for Chen", "intent": "lookup"}
+{"text": "retrieve revenue from the Orders sheet", "intent": "lookup"}
+{"text": "match this id to the customer name", "intent": "lookup"}
+{"text": "search for Bob in the Sales sheet", "intent": "lookup"}
+{"text": "bring over amount from Sales", "intent": "lookup"}
+{"text": "do a lookup between the two tables", "intent": "lookup"}
+{"text": "vlookup cost from the Orders sheet", "intent": "lookup"}
+{"text": "lookup the bonus for HR", "intent": "lookup"}
+{"text": "use xlookup to find sales for Sales", "intent": "lookup"}
+{"text": "find the salary of Finance using vlookup", "intent": "lookup"}
+{"text": "index match revenue for North", "intent": "lookup"}
+{"text": "get quantity from Orders where id is 1200", "intent": "lookup"}
+{"text": "look up active in the Employees table", "intent": "lookup"}
+{"text": "return the amount for employee Bob", "intent": "lookup"}
+{"text": "match HR and return cost", "intent": "lookup"}
+{"text": "cross reference Orders and Sales", "intent": "lookup"}
+{"text": "pull sales from another sheet", "intent": "lookup"}
+{"text": "join Customers with Sales on id", "intent": "lookup"}
+{"text": "find the department for Rina", "intent": "lookup"}
+{"text": "retrieve bonus from the Customers sheet", "intent": "lookup"}
+{"text": "search for Alice in the Employees sheet", "intent": "lookup"}
+{"text": "bring over revenue from Sales", "intent": "lookup"}
+{"text": "vlookup price from the Customers sheet", "intent": "lookup"}
+{"text": "lookup the amount for HR", "intent": "lookup"}
+{"text": "use xlookup to find score for Sales", "intent": "lookup"}
+{"text": "find the cost of Finance using vlookup", "intent": "lookup"}
+{"text": "index match bonus for North", "intent": "lookup"}
+{"text": "get sales from Customers where id is 1200", "intent": "lookup"}
+{"text": "look up active in the Orders table", "intent": "lookup"}
+{"text": "return the revenue for employee Alice", "intent": "lookup"}
+{"text": "match HR and return price", "intent": "lookup"}
+{"text": "cross reference Customers and Sales", "intent": "lookup"}
+{"text": "create a bar chart of salary by department", "intent": "create_chart"}
+{"text": "make a pie chart showing revenue", "intent": "create_chart"}
+{"text": "plot quantity against category", "intent": "create_chart"}
+{"text": "draw a line graph of price over status", "intent": "create_chart"}
+{"text": "chart amount by product", "intent": "create_chart"}
+{"text": "visualize score by manager", "intent": "create_chart"}
+{"text": "add a column chart to the sheet", "intent": "create_chart"}
+{"text": "graph revenue by quarter", "intent": "create_chart"}
+{"text": "show a scatter plot of sales and score", "intent": "create_chart"}
+{"text": "generate a chart from this data", "intent": "create_chart"}
+{"text": "insert a chart comparing revenue across status", "intent": "create_chart"}
+{"text": "create a doughnut chart of sales by region", "intent": "create_chart"}
+{"text": "make a histogram of price", "intent": "create_chart"}
+{"text": "display a trend line chart", "intent": "create_chart"}
+{"text": "plot the distribution of score", "intent": "create_chart"}
+{"text": "which chart best shows cost", "intent": "create_chart"}
+{"text": "I want a visual of bonus by category", "intent": "create_chart"}
+{"text": "add a bar graph for each department", "intent": "create_chart"}
+{"text": "chart the monthly totals", "intent": "create_chart"}
+{"text": "create a stacked column chart", "intent": "create_chart"}
+{"text": "make a graph of quantity over time", "intent": "create_chart"}
+{"text": "visualize the trend in price", "intent": "create_chart"}
+{"text": "draw a chart for active region", "intent": "create_chart"}
+{"text": "plot sales and cost on one chart", "intent": "create_chart"}
+{"text": "create a bar chart of cost by status", "intent": "create_chart"}
+{"text": "make a pie chart showing bonus", "intent": "create_chart"}
+{"text": "plot sales against manager", "intent": "create_chart"}
+{"text": "draw a line graph of salary over quarter", "intent": "create_chart"}
+{"text": "chart revenue by department", "intent": "create_chart"}
+{"text": "visualize quantity by region", "intent": "create_chart"}
+{"text": "show a scatter plot of score and quantity", "intent": "create_chart"}
+{"text": "insert a chart comparing bonus across quarter", "intent": "create_chart"}
+{"text": "make a histogram of salary", "intent": "create_chart"}
+{"text": "plot the distribution of quantity", "intent": "create_chart"}
+{"text": "which chart best shows price", "intent": "create_chart"}
+{"text": "I want a visual of amount by manager", "intent": "create_chart"}
+{"text": "make a graph of sales over time", "intent": "create_chart"}
+{"text": "visualize the trend in salary", "intent": "create_chart"}
+{"text": "draw a chart for active product", "intent": "create_chart"}
+{"text": "create a bar chart of price by quarter", "intent": "create_chart"}
+{"text": "make a pie chart showing amount", "intent": "create_chart"}
+{"text": "plot score against region", "intent": "create_chart"}
+{"text": "draw a line graph of cost over category", "intent": "create_chart"}
+{"text": "chart bonus by status", "intent": "create_chart"}
+{"text": "visualize sales by product", "intent": "create_chart"}
+{"text": "show a scatter plot of quantity and revenue", "intent": "create_chart"}
+{"text": "insert a chart comparing amount across category", "intent": "create_chart"}
+{"text": "make a histogram of cost", "intent": "create_chart"}
+{"text": "plot the distribution of sales", "intent": "create_chart"}
+{"text": "which chart best shows salary", "intent": "create_chart"}
+{"text": "create a pivot table of salary by department", "intent": "pivot_summary"}
+{"text": "pivot revenue by region", "intent": "pivot_summary"}
+{"text": "make a summary table of quantity by category", "intent": "pivot_summary"}
+{"text": "group by status and sum price", "intent": "pivot_summary"}
+{"text": "show totals by product", "intent": "pivot_summary"}
+{"text": "summarize score per manager", "intent": "pivot_summary"}
+{"text": "breakdown of cost by quarter", "intent": "pivot_summary"}
+{"text": "cross tab department and status", "intent": "pivot_summary"}
+{"text": "show total sales for each region", "intent": "pivot_summary"}
+{"text": "average salary per category", "intent": "pivot_summary"}
+{"text": "count orders by status", "intent": "pivot_summary"}
+{"text": "create a crosstab of product and category", "intent": "pivot_summary"}
+{"text": "summary of sales by region and quarter", "intent": "pivot_summary"}
+{"text": "pivot summary with rows quarter and values amount", "intent": "pivot_summary"}
+{"text": "aggregate score grouped by department", "intent": "pivot_summary"}
+{"text": "produce a static summary table", "intent": "pivot_summary"}
+{"text": "break down revenue by product", "intent": "pivot_summary"}
+{"text": "totals for each department", "intent": "pivot_summary"}
+{"text": "show a matrix of salary by product", "intent": "pivot_summary"}
+{"text": "group the data by manager and count", "intent": "pivot_summary"}
+{"text": "pivot items by quarter", "intent": "pivot_summary"}
+{"text": "summarize the data by department", "intent": "pivot_summary"}
+{"text": "sum amount for every region", "intent": "pivot_summary"}
+{"text": "table of average score by category", "intent": "pivot_summary"}
+{"text": "create a pivot table of cost by status", "intent": "pivot_summary"}
+{"text": "pivot bonus by product", "intent": "pivot_summary"}
+{"text": "make a summary table of sales by manager", "intent": "pivot_summary"}
+{"text": "group by quarter and sum salary", "intent": "pivot_summary"}
+{"text": "show totals by department", "intent": "pivot_summary"}
+{"text": "summarize quantity per region", "intent": "pivot_summary"}
+{"text": "breakdown of price by category", "intent": "pivot_summary"}
+{"text": "cross tab status and category", "intent": "pivot_summary"}
+{"text": "show total score for each product", "intent": "pivot_summary"}
+{"text": "average cost per manager", "intent": "pivot_summary"}
+{"text": "count items by quarter", "intent": "pivot_summary"}
+{"text": "create a crosstab of department and region", "intent": "pivot_summary"}
+{"text": "pivot summary with rows category and values revenue", "intent": "pivot_summary"}
+{"text": "aggregate quantity grouped by status", "intent": "pivot_summary"}
+{"text": "show a matrix of cost by department", "intent": "pivot_summary"}
+{"text": "group the data by region and count", "intent": "pivot_summary"}
+{"text": "pivot products by category", "intent": "pivot_summary"}
+{"text": "summarize the data by status", "intent": "pivot_summary"}
+{"text": "sum revenue for every product", "intent": "pivot_summary"}
+{"text": "table of average quantity by manager", "intent": "pivot_summary"}
+{"text": "create a pivot table of price by quarter", "intent": "pivot_summary"}
+{"text": "pivot amount by department", "intent": "pivot_summary"}
+{"text": "make a summary table of score by region", "intent": "pivot_summary"}
+{"text": "group by category and sum cost", "intent": "pivot_summary"}
+{"text": "show totals by status", "intent": "pivot_summary"}
+{"text": "summarize sales per product", "intent": "pivot_summary"}
+{"text": "hello", "intent": "unknown"}
+{"text": "thanks", "intent": "unknown"}
+{"text": "what is the weather", "intent": "unknown"}
+{"text": "send an email to the manager", "intent": "unknown"}
+{"text": "delete the Sales sheet", "intent": "unknown"}
+{"text": "rename column A", "intent": "unknown"}
+{"text": "protect the workbook", "intent": "unknown"}
+{"text": "merge these two workbooks", "intent": "unknown"}
+{"text": "print the workbook", "intent": "unknown"}
+{"text": "create a new workbook", "intent": "unknown"}
+{"text": "recolor the header row", "intent": "unknown"}
+{"text": "add a comment to cell B2", "intent": "unknown"}
+{"text": "sort", "intent": "unknown"}
+{"text": "do something with the data", "intent": "unknown"}
+{"text": "make it better", "intent": "unknown"}
+{"text": "median salary", "intent": "unknown"}
+{"text": "standard deviation of salary", "intent": "unknown"}
+{"text": "forecast next quarter", "intent": "unknown"}
+{"text": "run a regression", "intent": "unknown"}
+{"text": "translate this sheet", "intent": "unknown"}
+{"text": "share the file", "intent": "unknown"}
+{"text": "convert to PDF", "intent": "unknown"}
+{"text": "encrypt the workbook", "intent": "unknown"}
+{"text": "what is the capital of France", "intent": "unknown"}
+{"text": "remove duplicates", "intent": "unknown"}
+{"text": "find outliers", "intent": "unknown"}
+{"text": "fill missing values", "intent": "unknown"}
+{"text": "clean the data", "intent": "unknown"}
+{"text": "deduplicate rows", "intent": "unknown"}
+{"text": "perform a t-test", "intent": "unknown"}
+{"text": "email the report to Alice", "intent": "unknown"}
+{"text": "rename product to score", "intent": "unknown"}
+{"text": "color the manager cells blue", "intent": "unknown"}
+{"text": "add a hyperlink to C7", "intent": "unknown"}
+{"text": "protect Employees with a password", "intent": "unknown"}
+{"text": "export the workbook as CSV", "intent": "unknown"}
+{"text": "recalculate the workbook", "intent": "unknown"}
+{"text": "refresh the pivot table", "intent": "unknown"}
+{"text": "undo my last change", "intent": "unknown"}
+{"text": "open the file in Excel", "intent": "unknown"}
+{"text": "save a copy to my desktop", "intent": "unknown"}
+{"text": "send this to Rina", "intent": "unknown"}
+{"text": "make the header bold", "intent": "unknown"}
+{"text": "hide the category column", "intent": "unknown"}
+{"text": "freeze the top row", "intent": "unknown"}
+{"text": "sort alphabetically", "intent": "unknown"}
+{"text": "average", "intent": "unknown"}
+{"text": "show", "intent": "unknown"}
+{"text": "email the report to Maria", "intent": "unknown"}
+{"text": "delete the Employees sheet", "intent": "unknown"}
