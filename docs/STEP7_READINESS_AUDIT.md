@@ -1,5 +1,12 @@
 # Step 7 — Independent Readiness Audit (Checkpoint G)
 
+> **Historical record.** This was the original `NOT READY` audit. Its blockers
+> were remediated and approved in
+> [`STEP7_READINESS_RE_AUDIT.md`](STEP7_READINESS_RE_AUDIT.md). Its later
+> non-blocking caveats about `SortNode` and failed-replacement backup cleanup
+> were superseded by Step 8.1 hardening in
+> [`STEP8_1_HARDENING.md`](STEP8_1_HARDENING.md).
+
 ## Verdict
 
 **NOT READY**

@@ -1,5 +1,10 @@
 # Step 7 Readiness Re-Audit
 
+> **Historical approval record.** The caveats in section 4 were true at this
+> checkpoint. Step 8.1 later made evaluated `SortNode` plans work end-to-end and
+> swept backups when atomic replacement fails; see
+> [`STEP8_1_HARDENING.md`](STEP8_1_HARDENING.md).
+
 **Audit date:** 2026-11-23
 
 **Scope:** remediation of the three blockers in

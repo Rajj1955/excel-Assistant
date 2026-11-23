@@ -7,6 +7,12 @@ was not started.
 
 **Status:** complete and approved.
 
+> **Post-approval note.** The verification figures below are the historical Step
+> 8 approval evidence. Subsequent Step 8.1 hardening fixed response-contract and
+> reliability defects without changing the approved stage boundaries; see
+> [`STEP8_1_HARDENING.md`](STEP8_1_HARDENING.md). The current full suite is
+> recorded there.
+
 ## Verdict
 
 **READY FOR APPROVAL.**

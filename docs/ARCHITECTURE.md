@@ -308,6 +308,38 @@ examples and test evidence,
 remediation and execution-readiness verdict, and
 [`CHECKPOINT_G.md`](CHECKPOINT_G.md) for the Step 7 implementation map.
 
+## End-to-end facade (Steps 8 and 8.1)
+
+```
+run_query(query, workbook) (one call)
+  -> ConfidenceOrchestrator  (one interpretation pass, rules first)
+  -> plan_operation          (frozen planner, ValidatedPlan only)
+  -> execute_validated_plan_detailed
+  -> AssistantResponse       (ok / clarification / unsupported / error)
+```
+
+`pipeline.py` is the only application facade. It adds no second parser, no raw
+plan entry point and no HTTP, API or UI surface. Step 8.1 tightened its response
+contract so callers receive the operation result rather than only a success
+status:
+
+* `data["execution"]["table"]` contains real `columns`, `rows` and `row_count`
+  for filter and sort plans, and the same rows are written to the configured
+  workbook table sheet. Scalar formulas remain separate from independently
+  computed values and recalculation state.
+* `data["columns"]` and `data["workbook_schema"]` carry actual workbook column
+  metadata for schema queries.
+* Every success and error envelope is JSON-serializable through
+  `model_dump(mode="json")`, including Pydantic validation contexts.
+* Query length and parse depth are bounded before recursive parsing; forged
+  plan ids are rejected when a plan is validated or deserialized.
+* Evaluated table plans accept `SortNode`; a sort in a scalar formula plan is
+  still rejected as an unsupported sequence. Formula criteria masks wrap leaf
+  comparisons in `IFERROR(...,0)` so Excel error cells match the evaluator.
+
+See [`CHECKPOINT_H.md`](CHECKPOINT_H.md) for the approved facade and
+[`STEP8_1_HARDENING.md`](STEP8_1_HARDENING.md) for the post-approval fixes.
+
 ## Contracts (Step 1, exercised by Steps 2-4)
 
 * `workbook.py` — `HeaderConfig` (1-based rows), `ColumnMeta` (header path,
@@ -339,3 +371,4 @@ remediation and execution-readiness verdict, and
 | F | Planner AST semantics - **complete; this checkpoint** |
 | G | Formula engine and write safety - Step 7, complete and approved |
 | H | End-to-end and performance - Step 8, complete and approved |
+| H.1 | Response contract and reliability hardening - Step 8.1, complete |

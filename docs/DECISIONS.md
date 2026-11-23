@@ -990,3 +990,29 @@ structural guard that requires a real module using the four real stage entry
 points. Offline and end-to-end tests exercise the whole facade with sockets
 blocked, and a 5,000-row performance test guards against gross end-to-end
 regressions. Step 9 remains a Streamlit consumer of this library API.
+
+---
+
+## D-056 - Step 8.1 hardens result delivery, not stage boundaries
+
+**Decision.** After Step 8 approval, correctness fixes are confined to the
+existing facade and its already-owned execution/formula/NLU helpers.
+Table-producing plans return and write actual sorted/filtered rows; schema
+queries expose real workbook column metadata; plan ids are recomputed and
+verified on validation and deserialization; Excel error cells are non-matches in
+both formula masks and independent evaluation; query length and parse depth are
+bounded; validation error envelopes are JSON-safe; and a failed atomic
+replacement sweeps the backup created for that attempt. Planner-emitted Phase 1
+node kinds must be accepted by evaluation and by the formula/table path, with a
+structural architecture test enforcing the shared vocabulary.
+
+**Reason.** The independent audit found no defect that invalidated the approved
+repository baseline, but it did find supported queries that reported success
+without delivering the correct result, plus late failures and non-serializable
+error envelopes. Fixing those defects must not add a second interpretation path,
+change the frozen planner contract or begin Step 9.
+
+**Consequence.** The 755-test approved baseline is preserved and extended to 772
+tests. Step 0–7 behavior, offline defaults and ValidatedPlan-only execution stay
+intact. Historical audit caveats remain as records but are explicitly marked as
+superseded by the Step 8.1 hardening report.

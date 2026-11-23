@@ -5,16 +5,18 @@ English instructions, resolves them against the actual workbook structure,
 plans operations as a validated AST, generates Excel formulas, computes results
 independently, and writes safely to an output workbook.
 
-> **Current status: Steps 0–6 locked; Steps 7–8 complete and approved.**
+> **Current status: Steps 0–6 locked; Steps 7–8 complete and approved;
+> Step 8.1 correctness and reliability hardening complete.**
 > Contracts, configuration, workbook loading, merged/multi-row header
 > resolution, schema extraction, the negation-safe rules-first NLU layer,
 > offline semantic-model evaluation, calibrated rules-first confidence
 > orchestration, deterministic operation planning with a validated hand-off,
 > formula generation, independent evaluation, preflight reporting, safe
 > workbook writing and one end-to-end library facade are implemented and tested
-> (**755 tests; 18 Step 8 tests**). Step 7 admits only proven `ValidatedPlan`
-> issued by `validate_plan()`; no raw plan, unproven token or natural-language
-> input reaches execution, and Step 8 adds no second interpretation path.
+> (**772 tests: the approved 755-test baseline plus 17 new regressions**).
+> Step 7 admits only proven `ValidatedPlan` issued by `validate_plan()`; no raw
+> plan, unproven token or natural-language input reaches execution, and Step 8
+> adds no second interpretation path.
 > See
 > [`docs/CHECKPOINT_A.md`](docs/CHECKPOINT_A.md),
 > [`docs/CHECKPOINT_B.md`](docs/CHECKPOINT_B.md),
@@ -30,6 +32,8 @@ independently, and writes safely to an output workbook.
 > The Step 7 blocker audit, remediation and fresh approval audit are recorded in
 > [`docs/STEP7_READINESS_AUDIT.md`](docs/STEP7_READINESS_AUDIT.md) and
 > [`docs/STEP7_READINESS_RE_AUDIT.md`](docs/STEP7_READINESS_RE_AUDIT.md).
+> Post-approval Step 8.1 response-contract and reliability hardening is recorded
+> in [`docs/STEP8_1_HARDENING.md`](docs/STEP8_1_HARDENING.md).
 
 ## Layout
 
@@ -63,11 +67,22 @@ excell/
 
 ## Setup
 
+Windows (PowerShell):
+
 ```powershell
 python -m venv .venv --system-site-packages
 .\.venv\Scripts\python.exe -m pip install -e ".\backend" --no-build-isolation
 .\.venv\Scripts\python.exe -m pip install -e ".\backend[nlp]"      # optional NLP extras
 .\.venv\Scripts\python.exe -m spacy download en_core_web_sm       # setup-time only
+```
+
+macOS/Linux (`bash`/`sh`):
+
+```bash
+python3 -m venv .venv --system-site-packages
+.venv/bin/python -m pip install -e "./backend" --no-build-isolation
+.venv/bin/python -m pip install -e "./backend[nlp]"      # optional NLP extras
+.venv/bin/python -m spacy download en_core_web_sm       # setup-time only
 ```
 
 Model provisioning is a **setup/admin action**. Application processes never
@@ -78,9 +93,18 @@ explicitly overrides them for a provisioning command).
 
 To provision the sentence-transformers model once (network required):
 
+Windows (PowerShell):
+
 ```powershell
 $env:HF_HUB_OFFLINE='0'; $env:TRANSFORMERS_OFFLINE='0'
 .\.venv\Scripts\python.exe -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('sentence-transformers/all-MiniLM-L6-v2', device='cpu')"
+```
+
+macOS/Linux:
+
+```bash
+HF_HUB_OFFLINE=0 TRANSFORMERS_OFFLINE=0 \
+  .venv/bin/python -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('sentence-transformers/all-MiniLM-L6-v2', device='cpu')"
 ```
 
 After provisioning, `python -m excel_assistant.cli doctor` reports
@@ -89,10 +113,23 @@ use the local cache only.
 
 ## Tests
 
+Windows (PowerShell), from the repository root:
+
 ```powershell
 cd backend
-..\.venv\Scripts\python.exe -m pytest
+$env:PYTHONIOENCODING='utf-8'; ..\.venv\Scripts\python.exe -B -m pytest -q -p no:cacheprovider -o addopts=""
 ```
+
+macOS/Linux, from the repository root:
+
+```bash
+cd backend
+PYTHONIOENCODING=utf-8 ../.venv/bin/python -B -m pytest -q -p no:cacheprovider -o addopts=""
+```
+
+The pinned `-B`, `-p no:cacheprovider` and empty `addopts` keep the documented
+suite reproducible across developer configurations. Paths in examples use the
+host platform separator; Python APIs accept either separator.
 
 ## Diagnostics
 
@@ -107,6 +144,21 @@ cd backend
 ..\.venv\Scripts\python.exe -m excel_assistant.cli calibrate-confidence
 ..\.venv\Scripts\python.exe -m excel_assistant.cli orchestrate "sum the sales column"
 ..\.venv\Scripts\python.exe -m excel_assistant.cli run .\book.xlsx "sum salary where region is West"
+```
+
+The same commands on macOS/Linux:
+
+```bash
+cd backend
+../.venv/bin/python -m excel_assistant.cli doctor
+../.venv/bin/python -m excel_assistant.cli version
+../.venv/bin/python -m excel_assistant.cli schema "/path/to/workbook.xlsx"
+../.venv/bin/python -m excel_assistant.cli train-intent --model tfidf
+../.venv/bin/python -m excel_assistant.cli train-intent --model embedding
+../.venv/bin/python -m excel_assistant.cli evaluate-intent --model tfidf
+../.venv/bin/python -m excel_assistant.cli calibrate-confidence
+../.venv/bin/python -m excel_assistant.cli orchestrate "sum the sales column"
+../.venv/bin/python -m excel_assistant.cli run ./book.xlsx "sum salary where region is West"
 ```
 
 `doctor` reports every capability (libraries, spaCy model, sentence-transformers
@@ -343,10 +395,18 @@ response = run_query(
 )
 
 if response.status is ResponseStatus.OK:
-    result = response.data["execution"]  # formula, independent value, audit
+    result = response.data["execution"]  # formula/value/table, audit
     validation = response.data["validation"]
     preflight = response.data["fidelity"], response.data["source_integrity"]
+    response.model_dump(mode="json")  # every OK and error envelope is JSON-safe
 ```
+
+`execution.table` carries actual `columns`, `rows` and `row_count` for filter,
+sort and other table-producing queries; table results are also written to the
+configured workbook table sheet. A generated formula that is not written reports
+`formula_written=False` and `recalc_state=None`. Schema queries add
+`data["columns"]` with real sheet, letter, key, header path, inferred type and
+empty-header metadata, plus the full `data["workbook_schema"]`.
 
 Clarifications, unsupported intents, planning rejections, execution failures
 and typed workbook errors all return structured envelopes. The CLI exposes the
@@ -359,6 +419,8 @@ All values are configurable via environment variables:
 | Variable | Default | Meaning |
 |---|---|---|
 | `EXCEL_ASSISTANT_PHASE` | `1` | Active capability phase (1–4) |
+| `EXCEL_ASSISTANT_QUERY_MAX_CHARS` | `8192` | Maximum query length; longer input is a typed `QueryTooComplexError` |
+| `EXCEL_ASSISTANT_QUERY_MAX_PARSE_DEPTH` | `250` | Maximum condition nesting; deeper input is a typed `QueryTooComplexError` |
 | `EXCEL_ASSISTANT_INTENT_THRESHOLD` | `0.80` | Minimum intent confidence |
 | `EXCEL_ASSISTANT_INTENT_GAP` | `0.10` | Minimum top-two probability gap |
 | `EXCEL_ASSISTANT_RULE_SHORTCIRCUIT` | `0.95` | Rule layer short-circuit threshold |
@@ -402,7 +464,12 @@ All values are configurable via environment variables:
   copy or an in-place write with backup.
 * Planning is read-only and offline. Only a rules-origin `PROCEED` decision can
   become an AST; execution accepts only the `ValidatedPlan` issued by the
-  independent validator.
+  independent validator. Validation and deserialization recompute the plan id
+  from AST content and reject a forged identifier.
+* Query length and parse depth are bounded. Overlong or pathologically nested
+  queries produce typed rejections rather than leaking `RecursionError`.
+* Filter, sort and schema queries return the actual matching rows, ordered rows
+  or column metadata in the response; success status alone is not the result.
 * Schema extraction is read-only. It accepts `.xlsx`/`.xlsm`, hashes the bytes
   for stable identity, and rejects `.xls`, encrypted and corrupt files with
   typed errors.
@@ -410,7 +477,8 @@ All values are configurable via environment variables:
   and duplicate headers remain distinct candidates; a column is identified by
   sheet and letter, never by textual position.
 * Uncached formula values and Excel error values are reported as unknown, never
-  coerced to zero or text.
+  coerced to zero or text. Criteria masks treat Excel error cells as non-matches
+  in both the generated formula and the independent evaluator.
 * `openpyxl` does not calculate formulas; reported values come from an
   independent pandas computation and are labelled as such.
 * Formatting fidelity is bounded by `openpyxl`; see
