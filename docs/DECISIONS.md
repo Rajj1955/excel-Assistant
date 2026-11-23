@@ -1012,7 +1012,7 @@ without delivering the correct result, plus late failures and non-serializable
 error envelopes. Fixing those defects must not add a second interpretation path,
 change the frozen planner contract or begin Step 9.
 
-**Consequence.** The 755-test approved baseline is preserved and extended to 772
+**Consequence.** The 755-test approved baseline is preserved and extended to 773
 tests. Step 0–7 behavior, offline defaults and ValidatedPlan-only execution stay
 intact. Historical audit caveats remain as records but are explicitly marked as
 superseded by the Step 8.1 hardening report.

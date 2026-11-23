@@ -13,7 +13,7 @@ independently, and writes safely to an output workbook.
 > orchestration, deterministic operation planning with a validated hand-off,
 > formula generation, independent evaluation, preflight reporting, safe
 > workbook writing and one end-to-end library facade are implemented and tested
-> (**772 tests: the approved 755-test baseline plus 17 new regressions**).
+> (**773 tests: the approved 755-test baseline plus 18 new regressions**).
 > Step 7 admits only proven `ValidatedPlan` issued by `validate_plan()`; no raw
 > plan, unproven token or natural-language input reaches execution, and Step 8
 > adds no second interpretation path.
@@ -470,6 +470,8 @@ All values are configurable via environment variables:
   queries produce typed rejections rather than leaking `RecursionError`.
 * Filter, sort and schema queries return the actual matching rows, ordered rows
   or column metadata in the response; success status alone is not the result.
+  Missing or non-finite table cells are serialized as JSON `null`, never as
+  `NaN`, `Infinity` or `"NaT"`.
 * Schema extraction is read-only. It accepts `.xlsx`/`.xlsm`, hashes the bytes
   for stable identity, and rejects `.xls`, encrypted and corrupt files with
   typed errors.
