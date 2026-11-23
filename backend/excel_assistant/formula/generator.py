@@ -49,6 +49,7 @@ from excel_assistant.schemas.plan import (
     FilterGroup,
     FilterNode,
     ScanNode,
+    SortNode,
     WriteContent,
     WriteNode,
 )
@@ -120,6 +121,7 @@ _ALLOWED_NODES: Final[tuple[type[object], ...]] = (
     FilterNode,
     AggregateNode,
     EmitNode,
+    SortNode,
     WriteNode,
 )
 
@@ -616,6 +618,7 @@ def _analyze_plan(nodes: tuple[object, ...]) -> _PlanShape | None:
     scans = tuple(node for node in nodes if isinstance(node, ScanNode))
     filters = tuple(node for node in nodes if isinstance(node, FilterNode))
     aggregates = tuple(node for node in nodes if isinstance(node, AggregateNode))
+    sorts = tuple(node for node in nodes if isinstance(node, SortNode))
     emits = tuple(node for node in nodes if isinstance(node, EmitNode))
     writes = tuple(node for node in nodes if isinstance(node, WriteNode))
     if len(scans) != 1:
@@ -636,6 +639,12 @@ def _analyze_plan(nodes: tuple[object, ...]) -> _PlanShape | None:
             reason="unsupported-node-sequence",
             emit_count=len(emits),
         )
+    if len(sorts) > 1:
+        raise _execution_error(
+            "Formula generation supports at most one sort node",
+            reason="unsupported-node-sequence",
+            sort_count=len(sorts),
+        )
     if len(writes) > 1:
         raise _execution_error(
             "Formula generation supports at most one write node",
@@ -648,7 +657,15 @@ def _analyze_plan(nodes: tuple[object, ...]) -> _PlanShape | None:
     write = writes[0] if writes else None
     if emit.kind is EmitKind.TABLE:
         # A table emit is executed by the evaluator, not by a single formula.
+        # Sorting belongs to that evaluated frame, so no Excel SORT formula is
+        # needed (or produced) here.
         return None
+    if sorts:
+        raise _execution_error(
+            "Formula generation does not support sorting a scalar formula",
+            reason="unsupported-node-sequence",
+            node=sorts[0].id,
+        )
     if write is not None:
         if nodes.index(write) < nodes.index(emit):
             raise _execution_error(

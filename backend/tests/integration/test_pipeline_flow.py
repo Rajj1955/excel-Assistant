@@ -130,6 +130,38 @@ def test_table_query_returns_rows_and_writes_a_table_sheet(
         written.close()
 
 
+def test_sorted_table_query_returns_rows_in_requested_order(
+    tmp_path: Path, config: AppConfig
+) -> None:
+    source = _workbook(tmp_path)
+
+    response = run_query(
+        "sort employees by salary descending",
+        source,
+        config=_static_config(config),
+    )
+
+    assert response.status is ResponseStatus.OK
+    execution = response.data["execution"]
+    assert execution["formula"] is None
+    assert execution["table"]["columns"] == ["salary", "region"]
+    assert execution["table"]["rows"] == [
+        [100, "West"],
+        [70, "East"],
+        [50, "West"],
+    ]
+
+    output = Path(execution["output_path"])
+    written = load_workbook(output, data_only=True)
+    try:
+        table = written[config.write.table_sheet_name]
+        assert [cell.value for cell in table[2]] == [100, "West"]
+        assert [cell.value for cell in table[3]] == [70, "East"]
+        assert [cell.value for cell in table[4]] == [50, "West"]
+    finally:
+        written.close()
+
+
 def test_clarification_does_not_load_a_workbook_or_write(
     tmp_path: Path, config: AppConfig, monkeypatch: pytest.MonkeyPatch
 ) -> None:

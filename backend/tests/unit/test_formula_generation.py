@@ -640,6 +640,23 @@ def test_values_write_returns_none(config: AppConfig) -> None:
     assert generate_formula(token, schema, config) is None
 
 
+def test_sorted_table_emit_needs_no_formula(config: AppConfig) -> None:
+    schema = make_schema()
+    nodes: tuple[object, ...] = (
+        ScanNode(id="scan1", sheet="Employees"),
+        SortNode(
+            id="sort1",
+            keys=(SortKey(field=_field("A"), ascending=False),),
+            limit=10,
+        ),
+        EmitNode(id="emit1", kind=EmitKind.TABLE, source_node="sort1"),
+    )
+    plan = OperationPlan.from_nodes(nodes)  # type: ignore[arg-type]
+    token = _issue_validated_plan(plan, config=config, schema=schema)
+
+    assert generate_formula(token, schema, config) is None
+
+
 def test_unsupported_node_sequence_raises_execution_error(config: AppConfig) -> None:
     schema = make_schema()
     nodes: tuple[object, ...] = (
