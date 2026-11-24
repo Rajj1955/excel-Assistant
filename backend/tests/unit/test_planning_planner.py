@@ -227,6 +227,134 @@ def test_sort_without_field_is_rejected_not_inferred_from_output(
     assert "aggregate output" in outcome.reasons[0]
 
 
+def test_aggregate_with_resolved_sort_is_rejected_before_a_sort_node(
+    config: AppConfig,
+) -> None:
+    salary = make_entity("salary")
+    region = make_entity("region")
+    result = make_result(
+        Intent.AGGREGATE,
+        raw_query="sum salary sorted by region",
+        aggregate_function=AggregateFunction.SUM,
+        entities=(salary, region),
+        sorts=(SortSpec(field=region, direction=SortDirection.ASCENDING),),
+    )
+
+    outcome = plan_operation(make_decision(result), make_schema(), config)
+
+    _assert_rejected(outcome, PlanRejectionReason.INVALID_PLAN)
+    assert outcome.details["sort_key_count"] == 1
+    assert "scalar" in outcome.reasons[0]
+
+
+def test_aggregate_with_direction_only_sort_keeps_missing_parameter(
+    config: AppConfig,
+) -> None:
+    result = make_result(
+        Intent.AGGREGATE,
+        raw_query="sum salary sorted descending",
+        aggregate_function=AggregateFunction.SUM,
+        entities=(make_entity("salary"),),
+        sorts=(SortSpec(field=None, direction=SortDirection.DESCENDING),),
+    )
+
+    outcome = plan_operation(make_decision(result), make_schema(), config)
+
+    _assert_rejected(outcome, PlanRejectionReason.MISSING_PARAMETER)
+    assert "no resolved field" in outcome.reasons[0]
+
+
+def test_aggregate_with_unresolved_sort_field_keeps_unresolved_field(
+    config: AppConfig,
+) -> None:
+    result = make_result(
+        Intent.AGGREGATE,
+        raw_query="sum salary sorted by ghost",
+        aggregate_function=AggregateFunction.SUM,
+        entities=(make_entity("salary"),),
+        sorts=(
+            SortSpec(
+                field=make_entity("ghost"),
+                direction=SortDirection.ASCENDING,
+            ),
+        ),
+    )
+
+    outcome = plan_operation(make_decision(result), make_schema(), config)
+
+    _assert_rejected(outcome, PlanRejectionReason.UNRESOLVED_FIELD)
+
+
+def test_plain_aggregate_is_still_planned(config: AppConfig) -> None:
+    result = make_result(
+        Intent.AGGREGATE,
+        raw_query="sum salary",
+        aggregate_function=AggregateFunction.SUM,
+        entities=(make_entity("salary"),),
+    )
+
+    outcome = plan_operation(make_decision(result), make_schema(), config)
+
+    assert outcome.status is PlanStatus.PLANNED
+    assert outcome.plan is not None
+    assert outcome.plan.node_kinds() == (
+        NodeKind.SCAN,
+        NodeKind.AGGREGATE,
+        NodeKind.EMIT,
+    )
+    assert outcome.plan.nodes[-1].kind is EmitKind.VALUE
+
+
+def test_table_sort_is_still_planned(config: AppConfig) -> None:
+    result = make_result(
+        Intent.SORT_ROWS,
+        raw_query="sort employees by salary descending",
+        sorts=(
+            SortSpec(
+                field=make_entity("salary"),
+                direction=SortDirection.DESCENDING,
+            ),
+        ),
+    )
+
+    outcome = plan_operation(make_decision(result), make_schema(), config)
+
+    assert outcome.status is PlanStatus.PLANNED
+    assert outcome.plan is not None
+    assert outcome.plan.node_kinds() == (
+        NodeKind.SCAN,
+        NodeKind.SORT,
+        NodeKind.EMIT,
+    )
+    assert outcome.plan.nodes[-1].kind is EmitKind.TABLE
+
+
+def test_filter_followed_by_sort_is_still_planned(config: AppConfig) -> None:
+    result = make_result(
+        Intent.FILTER_ROWS,
+        raw_query="show employees where region is West sorted by salary descending",
+        conditions=(make_condition("region", ComparisonOperator.EQ, "West"),),
+        sorts=(
+            SortSpec(
+                field=make_entity("salary"),
+                direction=SortDirection.DESCENDING,
+            ),
+        ),
+    )
+
+    outcome = plan_operation(make_decision(result), make_schema(), config)
+
+    assert outcome.status is PlanStatus.PLANNED
+    assert outcome.plan is not None
+    assert outcome.plan.node_kinds() == (
+        NodeKind.SCAN,
+        NodeKind.FILTER,
+        NodeKind.SORT,
+        NodeKind.EMIT,
+    )
+    assert outcome.plan.nodes[-1].kind is EmitKind.TABLE
+
+
 def test_formula_write_without_target_is_rejected_not_guessed(
     config: AppConfig,
 ) -> None:

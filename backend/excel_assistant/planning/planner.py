@@ -330,6 +330,14 @@ class OperationPlanner:
                 )
 
             if sort_keys:
+                if intent is Intent.AGGREGATE:
+                    raise planning_error(
+                        PlanRejectionReason.INVALID_PLAN,
+                        "an aggregate result is a scalar, not a table; sorting an "
+                        "aggregate result is not supported",
+                        intent=intent.value,
+                        sort_key_count=len(sort_keys),
+                    )
                 nodes.append(
                     SortNode(id="sort1", keys=sort_keys, limit=sort_limit)
                 )

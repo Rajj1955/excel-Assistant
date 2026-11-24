@@ -1016,3 +1016,32 @@ change the frozen planner contract or begin Step 9.
 tests. Step 0–7 behavior, offline defaults and ValidatedPlan-only execution stay
 intact. Historical audit caveats remain as records but are explicitly marked as
 superseded by the Step 8.1 hardening report.
+
+---
+
+## D-057 - Step 6.1 rejects aggregate-plus-sort plans at planning time
+
+**Decision.** The inherited MEDIUM defect in which `sum salary sorted by region`
+planned `Scan -> Aggregate -> Sort -> Emit(VALUE from sort)` is fixed at its
+source. For `Intent.AGGREGATE`, the planner rejects a plan only when resolving
+sort evidence would actually append a `SortNode`. The validator also enforces a
+narrow source-kind matrix that mirrors the evaluator: `EmitKind.VALUE` and
+`EmitKind.FORMULA` require a scalar-producing aggregate, while
+`EmitKind.TABLE` accepts scan, filter, aggregate or sort sources. Deserialization
+continues to route through the same validator.
+
+**Reason.** A sort produces a frame, not a scalar. Admitting a scalar emit from a
+sort deferred a knowable plan-shape error to execution, where it surfaced as
+`execution_failed` instead of a typed planning rejection. Rejecting it in
+planning is the smallest correct fix and avoids duplicating plan-shape knowledge
+in the Step 8 facade or compensating in the evaluator.
+
+**Consequence.** Aggregate output sorting is explicitly unsupported and fails
+closed with `planning_rejected` / `invalid-plan`; plain aggregates, table sorts,
+filter-plus-sort queries, schema queries and formula writes are unchanged.
+Direction-only and unresolved sort evidence keep their previous rejection
+reasons. The change is limited to Step 6 production modules and Step 6/8 tests;
+Step 7 production logic and Steps 0–5 remain untouched. The baseline is extended
+from 773 to 792 passing tests. The Step 8.1 audit record remains historical
+evidence and the separate remediation record is
+`docs/STEP6_1_PLAN_SHAPE_HARDENING.md`.

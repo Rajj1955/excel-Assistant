@@ -63,6 +63,17 @@ _ORDERED_OPERATORS = frozenset(
     }
 )
 
+# Source capabilities mirror the independent evaluator: scan, filter, aggregate
+# and sort nodes all retain a frame, while only an aggregate also retains a
+# scalar. A sort therefore cannot feed a VALUE or FORMULA emit.
+_TABLE_SOURCE_TYPES = (ScanNode, FilterNode, AggregateNode, SortNode)
+_SCALAR_SOURCE_TYPES = (AggregateNode,)
+_EMIT_SOURCE_TYPES = {
+    EmitKind.VALUE: _SCALAR_SOURCE_TYPES,
+    EmitKind.TABLE: _TABLE_SOURCE_TYPES,
+    EmitKind.FORMULA: _SCALAR_SOURCE_TYPES,
+}
+
 
 def _invalid(message: str, **details: object) -> Exception:
     return planning_error(PlanRejectionReason.INVALID_PLAN, message, **details)
@@ -479,6 +490,7 @@ def validate_plan(
     seen: set[str] = set()
     earlier: dict[str, object] = {}
     terminal_count = 0
+    previous_id: str | None = None
     for node in nodes:
         if node.id in seen:
             raise _invalid(f"duplicate node id {node.id!r}", node=node.id)
@@ -555,11 +567,36 @@ def validate_plan(
                     limit=node.limit,
                 )
         elif isinstance(node, EmitNode):
-            if node.source_node is not None and node.source_node not in earlier:
+            source_id = node.source_node or previous_id
+            if source_id is not None and source_id not in earlier:
                 raise _invalid(
                     f"emit node {node.id!r} references an unknown source",
                     node=node.id,
+                    source=source_id,
                 )
+            if source_id is not None:
+                source_node = earlier[source_id]
+                allowed = _EMIT_SOURCE_TYPES.get(node.kind)
+                if allowed is None:
+                    raise _invalid(
+                        f"emit node {node.id!r} has an unsupported emit kind "
+                        f"{node.kind.value!r}",
+                        node=node.id,
+                        emit_kind=node.kind.value,
+                    )
+                if not isinstance(source_node, allowed):
+                    source_kind = str(
+                        getattr(source_node, "node", type(source_node).__name__)
+                    )
+                    raise _invalid(
+                        f"emit node {node.id!r} of kind {node.kind.value!r} "
+                        f"cannot source {source_kind!r} node {source_id!r}; the "
+                        "source produces the wrong result kind",
+                        node=node.id,
+                        source=source_id,
+                        source_kind=source_kind,
+                        emit_kind=node.kind.value,
+                    )
         elif isinstance(node, WriteNode):
             if node.content is not WriteContent.FORMULA:
                 raise _invalid(
@@ -588,6 +625,7 @@ def validate_plan(
         ):
             terminal_count += 1
         earlier[node.id] = node
+        previous_id = node.id
 
     if terminal_count != 1:
         raise _invalid("a valid plan has exactly one terminal emit or write node")

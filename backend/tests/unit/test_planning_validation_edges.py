@@ -51,8 +51,8 @@ def _failure(plan: OperationPlan, config: AppConfig, schema: Any) -> PlanningErr
     return info.value
 
 
-def _emit(source: str = "scan1") -> EmitNode:
-    return EmitNode(id="emit1", source_node=source)
+def _emit(source: str = "scan1", kind: EmitKind = EmitKind.VALUE) -> EmitNode:
+    return EmitNode(id="emit1", kind=kind, source_node=source)
 
 
 def test_rejects_multiple_scan_nodes(config: AppConfig) -> None:
@@ -122,7 +122,10 @@ def test_rejects_non_positive_sort_limit(config: AppConfig) -> None:
 def test_rejects_missing_write_sheet(config: AppConfig) -> None:
     plan = _plan(
         ScanNode(id="scan1", sheet="Employees"),
-        EmitNode(id="emit1", kind=EmitKind.FORMULA, source_node="scan1"),
+        AggregateNode(
+            id="aggregate1", function=AggregateFunction.SUM, field=_field()
+        ),
+        EmitNode(id="emit1", kind=EmitKind.FORMULA, source_node="aggregate1"),
         WriteNode(
             id="write1",
             target_sheet="Missing",
@@ -138,7 +141,10 @@ def test_rejects_missing_write_sheet(config: AppConfig) -> None:
 def test_rejects_non_canonical_write_cell(config: AppConfig) -> None:
     plan = _plan(
         ScanNode(id="scan1", sheet="Employees"),
-        EmitNode(id="emit1", kind=EmitKind.FORMULA, source_node="scan1"),
+        AggregateNode(
+            id="aggregate1", function=AggregateFunction.SUM, field=_field()
+        ),
+        EmitNode(id="emit1", kind=EmitKind.FORMULA, source_node="aggregate1"),
         WriteNode(
             id="write1",
             target_sheet="Employees",
@@ -154,7 +160,7 @@ def test_rejects_non_canonical_write_cell(config: AppConfig) -> None:
 def test_rejects_terminal_that_is_not_last(config: AppConfig) -> None:
     plan = _plan(
         ScanNode(id="scan1", sheet="Employees"),
-        _emit(),
+        _emit(kind=EmitKind.TABLE),
         AggregateNode(id="aggregate1", function=AggregateFunction.COUNT, field=None),
     )
     error = _failure(plan, config, make_schema())
@@ -246,7 +252,7 @@ def test_schema_validity_can_be_disabled(config: AppConfig) -> None:
         }
     )
     schema = make_schema().model_copy(update={"is_reliable": False})
-    plan = _plan(ScanNode(id="scan1", sheet="Employees"), _emit())
+    plan = _plan(ScanNode(id="scan1", sheet="Employees"), _emit(kind=EmitKind.TABLE))
     assert validate_plan(plan, relaxed, schema).plan is plan
 
 

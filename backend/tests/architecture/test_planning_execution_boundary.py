@@ -9,10 +9,15 @@ import pytest
 
 from excel_assistant.errors import PlanningError
 from excel_assistant.formula.generator import _ALLOWED_NODES
+from excel_assistant.planning import validation
 from excel_assistant.schemas.plan import (
+    AggregateNode,
+    EmitKind,
     EmitNode,
+    FilterNode,
     OperationPlan,
     ScanNode,
+    SortNode,
 )
 from excel_assistant.schemas.planning import ValidatedPlan, require_validated_plan
 
@@ -141,3 +146,30 @@ def test_execution_boundary_helper_rejects_unvalidated_plans() -> None:
 
     # A raw plan cannot masquerade as a validated plan through structural typing.
     assert not isinstance(raw, ValidatedPlan)
+
+
+def test_emit_source_capabilities_match_the_phase_one_shape_matrix() -> None:
+    """The validator's source kinds mirror evaluator frames/scalar storage."""
+
+    assert validation._SCALAR_SOURCE_TYPES == (AggregateNode,)
+    assert validation._TABLE_SOURCE_TYPES == (
+        ScanNode,
+        FilterNode,
+        AggregateNode,
+        SortNode,
+    )
+    assert set(validation._EMIT_SOURCE_TYPES) == set(EmitKind)
+    assert (
+        validation._EMIT_SOURCE_TYPES[EmitKind.VALUE]
+        == validation._SCALAR_SOURCE_TYPES
+    )
+    assert (
+        validation._EMIT_SOURCE_TYPES[EmitKind.TABLE]
+        == validation._TABLE_SOURCE_TYPES
+    )
+    assert (
+        validation._EMIT_SOURCE_TYPES[EmitKind.FORMULA]
+        == validation._SCALAR_SOURCE_TYPES
+    )
+    for allowed in validation._EMIT_SOURCE_TYPES.values():
+        assert set(allowed).issubset(validation._TABLE_SOURCE_TYPES)

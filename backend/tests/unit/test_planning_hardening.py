@@ -63,7 +63,7 @@ def _plan(*nodes: Any, query: str = "test query") -> OperationPlan:
 def _valid_plan() -> OperationPlan:
     return _plan(
         ScanNode(id="scan1", sheet="Employees"),
-        EmitNode(id="emit1", source_node="scan1"),
+        EmitNode(id="emit1", kind=EmitKind.TABLE, source_node="scan1"),
     )
 
 
@@ -131,7 +131,7 @@ def test_validator_rejects_orphan_node(config: AppConfig) -> None:
     plan = _plan(
         ScanNode(id="scan1", sheet="Employees"),
         AggregateNode(id="orphan", function=AggregateFunction.SUM, field=_field()),
-        EmitNode(id="emit1", source_node="scan1"),
+        EmitNode(id="emit1", kind=EmitKind.TABLE, source_node="scan1"),
     )
     error = _failure(plan, config, make_schema())
     assert "reachable" in error.message.lower() or "orphan" in error.message.lower()
@@ -150,7 +150,7 @@ def test_validator_rejects_cross_sheet_field(config: AppConfig) -> None:
                 ),
             ),
         ),
-        EmitNode(id="emit1", source_node="filter1"),
+        EmitNode(id="emit1", kind=EmitKind.TABLE, source_node="filter1"),
     )
     error = _failure(plan, config, _two_sheet_schema())
     assert "sheet" in error.message.lower()
@@ -159,7 +159,10 @@ def test_validator_rejects_cross_sheet_field(config: AppConfig) -> None:
 def test_validator_rejects_out_of_grid_write_target(config: AppConfig) -> None:
     plan = _plan(
         ScanNode(id="scan1", sheet="Employees"),
-        EmitNode(id="emit1", kind=EmitKind.FORMULA, source_node="scan1"),
+        AggregateNode(
+            id="aggregate1", function=AggregateFunction.SUM, field=_field()
+        ),
+        EmitNode(id="emit1", kind=EmitKind.FORMULA, source_node="aggregate1"),
         WriteNode(
             id="write1",
             target_sheet="Employees",

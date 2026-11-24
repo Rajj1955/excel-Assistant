@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from pathlib import Path
 from typing import Any
 
@@ -200,6 +201,66 @@ def test_sorted_table_query_returns_rows_in_requested_order(
         assert [cell.value for cell in table[4]] == [50, "West"]
     finally:
         written.close()
+
+
+def test_filtered_sorted_table_query_returns_rows_in_requested_order(
+    tmp_path: Path, config: AppConfig
+) -> None:
+    source = _workbook(tmp_path)
+
+    response = run_query(
+        "show employees where region is West and salary > 40 "
+        "sorted by salary descending",
+        source,
+        config=_static_config(config),
+    )
+
+    assert response.status is ResponseStatus.OK
+    execution = response.data["execution"]
+    assert execution["table"]["columns"] == ["salary", "region"]
+    assert execution["table"]["rows"] == [[100, "West"], [50, "West"]]
+    assert execution["table"]["row_count"] == 2
+
+
+def test_plain_aggregate_query_still_executes(
+    tmp_path: Path, config: AppConfig
+) -> None:
+    source = _workbook(tmp_path)
+
+    response = run_query("sum salary", source, config=_static_config(config))
+
+    assert response.status is ResponseStatus.OK
+    assert response.data["execution"]["value"]["value"] == 220.0
+    assert response.data["execution"]["table"] is None
+
+
+def test_aggregate_with_resolved_sort_is_rejected_before_execution(
+    tmp_path: Path, config: AppConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _workbook(tmp_path)
+    source_hash = _sha256(source)
+
+    def forbidden(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("a rejected plan must not reach execution")
+
+    monkeypatch.setattr(pipeline, "execute_validated_plan_detailed", forbidden)
+
+    response = run_query(
+        "sum salary sorted by region",
+        source,
+        config=_static_config(config),
+    )
+
+    assert response.status is ResponseStatus.ERROR
+    assert response.error is not None
+    assert response.error.code == "planning_rejected"
+    assert response.data["plan_status"] == "rejected"
+    assert response.data["plan_rejection"] == "invalid-plan"
+    assert "execution" not in response.data
+    assert any("scalar" in reason for reason in response.data["plan_reasons"])
+    json.dumps(response.model_dump(mode="json"), allow_nan=False)
+    assert _sha256(source) == source_hash
+    assert not (tmp_path / "book_assistant.xlsx").exists()
 
 
 def test_clarification_does_not_load_a_workbook_or_write(

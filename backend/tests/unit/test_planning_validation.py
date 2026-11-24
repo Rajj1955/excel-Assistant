@@ -8,7 +8,12 @@ import pytest
 
 from excel_assistant.config import AppConfig
 from excel_assistant.errors import PlanningError
-from excel_assistant.planning import validate_plan, validation_reasons
+from excel_assistant.planning import (
+    deserialize_plan,
+    serialize_plan,
+    validate_plan,
+    validation_reasons,
+)
 from excel_assistant.schemas.nlu import ComparisonOperator
 from excel_assistant.schemas.plan import (
     AggregateFunction,
@@ -78,13 +83,162 @@ def test_validate_plan_accepts_canonical_plan_without_mutation(config: AppConfig
             id="aggregate1", function=AggregateFunction.SUM, field=_field()
         ),
         SortNode(id="sort1", keys=(SortKey(field=_field()),), limit=5),
-        EmitNode(id="emit1", source_node="sort1"),
+        EmitNode(id="emit1", kind=EmitKind.TABLE, source_node="sort1"),
     )
     before = plan.model_dump(mode="json")
 
     validated = validate_plan(plan, config, make_schema())
     assert validated.plan is plan
     assert plan.model_dump(mode="json") == before
+
+
+def test_validate_plan_rejects_value_emit_sourced_from_a_sort_node(
+    config: AppConfig,
+) -> None:
+    plan = _plan(
+        ScanNode(id="scan1", sheet="Employees"),
+        SortNode(id="sort1", keys=(SortKey(field=_field()),)),
+        EmitNode(id="emit1", kind=EmitKind.VALUE, source_node="sort1"),
+    )
+
+    error = _failure(plan, config, make_schema())
+
+    assert error.details["reason"] == PlanRejectionReason.INVALID_PLAN.value
+    assert error.details["source_kind"] == "sort"
+    assert error.details["emit_kind"] == "value"
+    assert "wrong result kind" in error.message
+
+
+def test_validate_plan_rejects_value_emit_sourced_from_a_scan_node(
+    config: AppConfig,
+) -> None:
+    plan = _plan(
+        ScanNode(id="scan1", sheet="Employees"),
+        EmitNode(id="emit1", kind=EmitKind.VALUE, source_node="scan1"),
+    )
+
+    error = _failure(plan, config, make_schema())
+
+    assert error.details["reason"] == PlanRejectionReason.INVALID_PLAN.value
+    assert error.details["source_kind"] == "scan"
+
+
+def test_validate_plan_checks_an_implicit_value_emit_source(
+    config: AppConfig,
+) -> None:
+    plan = _plan(
+        ScanNode(id="scan1", sheet="Employees"),
+        EmitNode(id="emit1", kind=EmitKind.VALUE),
+    )
+
+    error = _failure(plan, config, make_schema())
+
+    assert error.details["reason"] == PlanRejectionReason.INVALID_PLAN.value
+    assert error.details["source"] == "scan1"
+
+
+def test_validate_plan_accepts_an_implicit_aggregate_value_emit(
+    config: AppConfig,
+) -> None:
+    plan = _plan(
+        ScanNode(id="scan1", sheet="Employees"),
+        AggregateNode(
+            id="aggregate1", function=AggregateFunction.SUM, field=_field()
+        ),
+        EmitNode(id="emit1", kind=EmitKind.VALUE),
+    )
+
+    validated = validate_plan(plan, config, make_schema())
+
+    assert validated.plan is plan
+
+
+def test_validate_plan_accepts_table_emit_from_a_sort_node(config: AppConfig) -> None:
+    plan = _plan(
+        ScanNode(id="scan1", sheet="Employees"),
+        SortNode(id="sort1", keys=(SortKey(field=_field()),)),
+        EmitNode(id="emit1", kind=EmitKind.TABLE, source_node="sort1"),
+    )
+
+    validated = validate_plan(plan, config, make_schema())
+
+    assert validated.plan is plan
+
+
+def test_validate_plan_accepts_table_emit_from_an_aggregate(
+    config: AppConfig,
+) -> None:
+    plan = _plan(
+        ScanNode(id="scan1", sheet="Employees"),
+        AggregateNode(
+            id="aggregate1", function=AggregateFunction.SUM, field=_field()
+        ),
+        EmitNode(id="emit1", kind=EmitKind.TABLE, source_node="aggregate1"),
+    )
+
+    validated = validate_plan(plan, config, make_schema())
+
+    assert validated.plan is plan
+
+
+def test_validate_plan_rejects_formula_emit_sourced_from_a_table_node(
+    config: AppConfig,
+) -> None:
+    plan = _plan(
+        ScanNode(id="scan1", sheet="Employees"),
+        EmitNode(id="emit1", kind=EmitKind.FORMULA, source_node="scan1"),
+        WriteNode(
+            id="write1",
+            target_sheet="Employees",
+            target_cell="B2",
+            content=WriteContent.FORMULA,
+            source_node="emit1",
+        ),
+    )
+
+    error = _failure(plan, config, make_schema())
+
+    assert error.details["reason"] == PlanRejectionReason.INVALID_PLAN.value
+    assert error.details["source_kind"] == "scan"
+
+
+def test_validate_plan_accepts_formula_emit_from_an_aggregate(
+    config: AppConfig,
+) -> None:
+    plan = _plan(
+        ScanNode(id="scan1", sheet="Employees"),
+        AggregateNode(
+            id="aggregate1", function=AggregateFunction.SUM, field=_field()
+        ),
+        EmitNode(id="emit1", kind=EmitKind.FORMULA, source_node="aggregate1"),
+        WriteNode(
+            id="write1",
+            target_sheet="Employees",
+            target_cell="B2",
+            content=WriteContent.FORMULA,
+            source_node="emit1",
+        ),
+    )
+
+    validated = validate_plan(plan, config, make_schema())
+
+    assert validated.plan is plan
+
+
+def test_deserialize_rejects_an_incompatible_emit_source_kind(
+    config: AppConfig,
+) -> None:
+    plan = _plan(
+        ScanNode(id="scan1", sheet="Employees"),
+        SortNode(id="sort1", keys=(SortKey(field=_field()),)),
+        EmitNode(id="emit1", kind=EmitKind.VALUE, source_node="sort1"),
+    )
+
+    with pytest.raises(PlanningError) as info:
+        deserialize_plan(serialize_plan(plan), config, make_schema())
+
+    assert info.value.details["reason"] == PlanRejectionReason.INVALID_PLAN.value
+    assert info.value.details["source_kind"] == "sort"
 
 
 def test_validate_plan_rejects_unknown_field(config: AppConfig) -> None:
@@ -295,8 +449,8 @@ def test_validate_plan_rejects_literal_with_aggregate_reference(config: AppConfi
 def test_validate_plan_rejects_multiple_terminal_nodes(config: AppConfig) -> None:
     plan = _plan(
         ScanNode(id="scan1", sheet="Employees"),
-        EmitNode(id="emit1", source_node="scan1"),
-        EmitNode(id="emit2", source_node="scan1"),
+        EmitNode(id="emit1", kind=EmitKind.TABLE, source_node="scan1"),
+        EmitNode(id="emit2", kind=EmitKind.TABLE, source_node="scan1"),
     )
     error = _failure(plan, config, make_schema())
     assert error.details["reason"] == PlanRejectionReason.INVALID_PLAN.value
@@ -318,7 +472,10 @@ def test_validate_plan_rejects_formula_emit_without_write(config: AppConfig) -> 
 def test_validate_plan_rejects_unsupported_write_content(config: AppConfig) -> None:
     plan = _plan(
         ScanNode(id="scan1", sheet="Employees"),
-        EmitNode(id="emit1", kind=EmitKind.FORMULA, source_node="scan1"),
+        AggregateNode(
+            id="aggregate1", function=AggregateFunction.SUM, field=_field()
+        ),
+        EmitNode(id="emit1", kind=EmitKind.FORMULA, source_node="aggregate1"),
         WriteNode(
             id="write1",
             target_sheet="Employees",
@@ -335,7 +492,10 @@ def test_validate_plan_rejects_unsupported_write_content(config: AppConfig) -> N
 def test_validate_plan_rejects_invalid_target_cell(config: AppConfig) -> None:
     plan = _plan(
         ScanNode(id="scan1", sheet="Employees"),
-        EmitNode(id="emit1", kind=EmitKind.FORMULA, source_node="scan1"),
+        AggregateNode(
+            id="aggregate1", function=AggregateFunction.SUM, field=_field()
+        ),
+        EmitNode(id="emit1", kind=EmitKind.FORMULA, source_node="aggregate1"),
         WriteNode(
             id="write1",
             target_sheet="Employees",

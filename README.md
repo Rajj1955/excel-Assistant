@@ -6,14 +6,15 @@ plans operations as a validated AST, generates Excel formulas, computes results
 independently, and writes safely to an output workbook.
 
 > **Current status: Steps 0–6 locked; Steps 7–8 complete and approved;
-> Step 8.1 correctness and reliability hardening complete.**
+> Step 8.1 correctness and reliability hardening complete; Step 6.1
+> aggregate-plus-sort plan-shape hardening complete.**
 > Contracts, configuration, workbook loading, merged/multi-row header
 > resolution, schema extraction, the negation-safe rules-first NLU layer,
 > offline semantic-model evaluation, calibrated rules-first confidence
 > orchestration, deterministic operation planning with a validated hand-off,
 > formula generation, independent evaluation, preflight reporting, safe
 > workbook writing and one end-to-end library facade are implemented and tested
-> (**773 tests: the approved 755-test baseline plus 18 new regressions**).
+> (**792 tests: the approved 755-test baseline plus 37 new regressions**).
 > Step 7 admits only proven `ValidatedPlan` issued by `validate_plan()`; no raw
 > plan, unproven token or natural-language input reaches execution, and Step 8
 > adds no second interpretation path.
@@ -34,6 +35,9 @@ independently, and writes safely to an output workbook.
 > [`docs/STEP7_READINESS_RE_AUDIT.md`](docs/STEP7_READINESS_RE_AUDIT.md).
 > Post-approval Step 8.1 response-contract and reliability hardening is recorded
 > in [`docs/STEP8_1_HARDENING.md`](docs/STEP8_1_HARDENING.md).
+> The follow-up Step 6.1 aggregate-plus-sort plan-shape remediation is recorded
+> in
+> [`docs/STEP6_1_PLAN_SHAPE_HARDENING.md`](docs/STEP6_1_PLAN_SHAPE_HARDENING.md).
 
 ## Layout
 
