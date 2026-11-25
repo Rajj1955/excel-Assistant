@@ -29,6 +29,7 @@ from excel_assistant.planning.errors import (
 from excel_assistant.planning.resolution import FieldResolver, _entity_text
 from excel_assistant.planning.translation import translate_condition, translate_group
 from excel_assistant.planning.validation import validate_plan
+from excel_assistant.planning.value_binding import bind_value_evidence
 from excel_assistant.schemas.confidence import ConfidenceDecision, ConfidenceSource
 from excel_assistant.schemas.nlu import (
     ConditionGroup,
@@ -279,6 +280,7 @@ class OperationPlanner:
             preferred_sheet=sheet_hint,
             resolutions=result.resolutions,
         )
+        all_traces: tuple[ResolutionTrace, ...] = ()
         try:
             cache: dict[DetectedEntity, FieldRef] = {}
 
@@ -292,11 +294,41 @@ class OperationPlanner:
                 sort.field for sort in result.sorts if sort.field is not None
             )
             used_keys = {_warning_key(entity) for entity in used_fields}
+            all_traces = resolver.traces
 
-            filter_expression = self._filter_expression(result, resolver, cache)
+            # Explicit fields are resolved first because they determine the
+            # worksheet scope for any value-only evidence Step 3 preserved.
             aggregate_field = self._aggregate_field(result, used_keys, resolve)
             sort_keys, sort_limit = self._sort_keys(result, resolve)
             sheet = sheet_hint or self._infer_sheet(cache, schema)
+
+            binding = bind_value_evidence(result, schema, preferred_sheet=sheet)
+            final_resolver = (
+                FieldResolver(
+                    self.config,
+                    schema,
+                    preferred_sheet=sheet,
+                    resolutions=result.resolutions + binding.resolutions,
+                )
+                if binding.conditions
+                else resolver
+            )
+            all_traces = all_traces + binding.traces
+            filter_parts: list[object] = [self._filter_expression(result, final_resolver)]
+            filter_parts.extend(
+                translate_condition(condition, final_resolver)
+                for condition in binding.conditions
+            )
+            all_traces = all_traces + final_resolver.traces
+            present_parts = [part for part in filter_parts if part is not None]
+            filter_expression: object | None = None
+            if len(present_parts) == 1:
+                filter_expression = present_parts[0]
+            elif present_parts:
+                filter_expression = FilterGroup(
+                    operator=LogicalCombine.AND,
+                    conditions=tuple(present_parts),  # type: ignore[arg-type]
+                )
 
             nodes: list[object] = [ScanNode(id="scan1", sheet=sheet)]
             if filter_expression is not None:
@@ -372,19 +404,19 @@ class OperationPlanner:
                 query=decision.raw_query,
                 nodes=node_tuple,
             )
-            return plan, resolver.traces
+            return plan, all_traces
         except PlanningError as exc:
             # Preserve the traces recorded before the failure so the rejection
             # outcome can report the same evidence as a successful plan.
-            raise with_traces(exc, resolver.traces) from exc
+            raise with_traces(exc, all_traces) from exc
         except ValidationError as exc:
-            raise with_traces(validation_error(exc), resolver.traces) from exc
+            raise with_traces(validation_error(exc), all_traces) from exc
 
     def _filter_expression(
         self,
         result: NLUResult,
         resolver: FieldResolver,
-        cache: dict[DetectedEntity, FieldRef],
+        cache: dict[DetectedEntity, FieldRef] | None = None,
     ) -> object | None:
         del cache  # translation uses the resolver with its own trace cache
         if result.condition_group is not None:

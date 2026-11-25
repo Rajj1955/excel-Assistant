@@ -7,14 +7,17 @@ independently, and writes safely to an output workbook.
 
 > **Current status: Steps 0–6 locked; Steps 7–8 complete and approved;
 > Step 8.1 correctness and reliability hardening complete; Step 6.1
-> aggregate-plus-sort plan-shape hardening complete.**
+> aggregate-plus-sort plan-shape hardening complete; Step 9 Streamlit
+> frontend complete.**
 > Contracts, configuration, workbook loading, merged/multi-row header
 > resolution, schema extraction, the negation-safe rules-first NLU layer,
 > offline semantic-model evaluation, calibrated rules-first confidence
 > orchestration, deterministic operation planning with a validated hand-off,
 > formula generation, independent evaluation, preflight reporting, safe
-> workbook writing and one end-to-end library facade are implemented and tested
-> (**792 tests: the approved 755-test baseline plus 37 new regressions**).
+> workbook writing, one end-to-end library facade and a thin Streamlit
+> frontend are implemented and tested
+> (**876 passing tests: the approved 755-test baseline plus 121 additive
+> regressions; 3 opt-in live-browser tests are skipped by default**).
 > Step 7 admits only proven `ValidatedPlan` issued by `validate_plan()`; no raw
 > plan, unproven token or natural-language input reaches execution, and Step 8
 > adds no second interpretation path.
@@ -38,6 +41,8 @@ independently, and writes safely to an output workbook.
 > The follow-up Step 6.1 aggregate-plus-sort plan-shape remediation is recorded
 > in
 > [`docs/STEP6_1_PLAN_SHAPE_HARDENING.md`](docs/STEP6_1_PLAN_SHAPE_HARDENING.md).
+> The Step 9 Streamlit consumer and its boundary guards are recorded in
+> [`docs/STEP9_STREAMLIT_FRONTEND.md`](docs/STEP9_STREAMLIT_FRONTEND.md).
 
 ## Layout
 
@@ -66,7 +71,7 @@ excell/
 │   ├── reports/               # evaluation reports (generated, git-ignored)
 │   └── tests/                 # unit / integration / performance / architecture
 ├── docs/                      # architecture, decisions, fidelity limitations
-└── frontend/                  # Streamlit (phase 9)
+└── frontend/                  # Streamlit frontend (Step 9)
 ```
 
 ## Setup
@@ -77,6 +82,7 @@ Windows (PowerShell):
 python -m venv .venv --system-site-packages
 .\.venv\Scripts\python.exe -m pip install -e ".\backend" --no-build-isolation
 .\.venv\Scripts\python.exe -m pip install -e ".\backend[nlp]"      # optional NLP extras
+.\.venv\Scripts\python.exe -m pip install -e ".\backend[ui]"       # optional Streamlit frontend
 .\.venv\Scripts\python.exe -m spacy download en_core_web_sm       # setup-time only
 ```
 
@@ -86,6 +92,7 @@ macOS/Linux (`bash`/`sh`):
 python3 -m venv .venv --system-site-packages
 .venv/bin/python -m pip install -e "./backend" --no-build-isolation
 .venv/bin/python -m pip install -e "./backend[nlp]"      # optional NLP extras
+.venv/bin/python -m pip install -e "./backend[ui]"       # optional Streamlit frontend
 .venv/bin/python -m spacy download en_core_web_sm       # setup-time only
 ```
 
@@ -416,6 +423,35 @@ Clarifications, unsupported intents, planning rejections, execution failures
 and typed workbook errors all return structured envelopes. The CLI exposes the
 same facade as `run`; see [`docs/CHECKPOINT_H.md`](docs/CHECKPOINT_H.md).
 
+## Streamlit frontend (Step 9)
+
+`frontend/app.py` is a thin consumer of the same facade. It copies an uploaded
+`.xlsx`/`.xlsm` workbook into a temporary workspace, sends one query through
+`run_query()`, renders the shared `AssistantResponse` (values, tables, schema
+metadata, formulas, clarifications, unsupported operations and typed errors),
+and offers the generated workbook as a download. It does not import the NLU,
+planning, validation or execution internals and writes no workbook itself.
+
+Windows (PowerShell), from the repository root:
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -e ".\backend[ui]" --no-build-isolation
+.\.venv\Scripts\python.exe -m streamlit run .\frontend\app.py
+```
+
+macOS/Linux:
+
+```bash
+.venv/bin/python -m pip install -e "./backend[ui]" --no-build-isolation
+.venv/bin/python -m streamlit run ./frontend/app.py
+```
+
+The UI offers `copy_only` and `in_place_with_backup`; unconditional `in_place`
+remains CLI/API-only. Because uploads are processed in a temporary workspace,
+the local original file is never modified. See
+[`docs/STEP9_STREAMLIT_FRONTEND.md`](docs/STEP9_STREAMLIT_FRONTEND.md) and
+[`frontend/README.md`](frontend/README.md).
+
 ## Configuration
 
 All values are configurable via environment variables:
@@ -462,6 +498,9 @@ All values are configurable via environment variables:
   installed before any ML import, models are loaded from local caches only, and
   an integration test runs the complete pipeline with socket entry points
   blocked.
+* The Streamlit frontend is a thin consumer: every submission calls
+  `run_query()` once, uploaded bytes live in a temporary workspace, and the
+  UI exposes no second interpretation, planning, validation or execution path.
 * Missing models degrade to the rule/TF-IDF path; recall decreases, precision
   does not.
 * The original workbook is never overwritten by default; the user chooses a

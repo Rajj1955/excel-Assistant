@@ -27,8 +27,10 @@ from excel_assistant.nlu.conditions import ConditionParseResult, parse_condition
 from excel_assistant.nlu.entities import EntityExtraction, extract_entities
 from excel_assistant.nlu.negation import NegationAnalysis, detect_negation
 from excel_assistant.nlu.preprocessing import PreprocessedQuery, preprocess_query
+from excel_assistant.nlu.values import COUNT_TOKEN_SOURCE
 from excel_assistant.schemas.nlu import (
     AggregateFunction,
+    EntityKind,
     Intent,
     NLULayer,
     NLUResult,
@@ -155,7 +157,7 @@ INTENT_RULES: Final[tuple[IntentRule, ...]] = (
     _rule(
         "sort-limit",
         Intent.SORT_ROWS,
-        r"\b(?:top|bottom|first|last)\s+\d+\b",
+        rf"\b(?:top|bottom|first|last)\s+{COUNT_TOKEN_SOURCE}\b",
         0.94,
         reason="row limit cue",
     ),
@@ -627,6 +629,50 @@ def classify_intent(
     )
 
 
+_VALUE_BINDING_WARNING: Final[str] = (
+    "value-filter-evidence: value evidence requires workbook-aware binding "
+    "to an anchored column."
+)
+
+
+def _anchored_value_warnings(
+    warnings: tuple[str, ...],
+    entities: tuple[object, ...],
+    *,
+    aggregate_function: AggregateFunction | None,
+    sorts: tuple[object, ...],
+    conditions: ConditionParseResult,
+) -> tuple[str, ...]:
+    """Reclassify value-only evidence when an explicit field anchors it.
+
+    A row noun plus a preposition still does not name a filter column. When the
+    same query names an aggregate or sort column, however, that column fixes
+    the worksheet and the workbook-aware planner can bind the surviving value
+    evidence deterministically. This is distinct from a genuinely unresolved
+    filter with no anchor, which keeps its absolute clarification gate.
+    """
+
+    has_value = any(
+        getattr(entity, "kind", None) is EntityKind.VALUE for entity in entities
+    )
+    has_anchor = (
+        aggregate_function is not None
+        or any(getattr(sort, "field", None) is not None for sort in sorts)
+    )
+    if not has_value or not has_anchor:
+        return warnings
+    if conditions.conditions or conditions.condition_group is not None:
+        # Explicit predicates are already workbook-bound; do not reinterpret
+        # their literals as additional filters.
+        return warnings
+    return tuple(
+        _VALUE_BINDING_WARNING
+        if warning.startswith("unresolved-filter-field:")
+        else warning
+        for warning in warnings
+    )
+
+
 class RuleEngine:
     """Rules-only NLU front end."""
 
@@ -675,6 +721,15 @@ class RuleEngine:
         warnings.extend(decision.warnings)
         warnings.extend(decision.ambiguities)
         warnings.extend(entity_extraction.warnings)
+        warnings = list(
+            _anchored_value_warnings(
+                tuple(warnings),
+                entity_extraction.entities,
+                aggregate_function=decision.aggregate_function,
+                sorts=entity_extraction.sorts,
+                conditions=conditions,
+            )
+        )
 
         # A schema question describes the workbook; it does not filter rows.
         # Suppress condition evidence that the generic clause parser may have

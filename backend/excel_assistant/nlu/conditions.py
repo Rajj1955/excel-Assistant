@@ -89,6 +89,45 @@ _ROW_NOUNS: Final[frozenset[str]] = frozenset(
     }
 )
 
+#: Words that terminate a literal value when they follow it. They introduce
+#: either a field name ("the IT department") or a later clause ("sorted by").
+_VALUE_TRAILING_WORDS: Final[frozenset[str]] = frozenset(
+    {
+        "department",
+        "departments",
+        "location",
+        "locations",
+        "region",
+        "regions",
+        "city",
+        "cities",
+        "month",
+        "months",
+        "year",
+        "years",
+        "category",
+        "categories",
+        "product",
+        "products",
+        "office",
+        "offices",
+        "sort",
+        "sorted",
+        "sorting",
+        "order",
+        "ordered",
+        "ordering",
+        "arrange",
+        "arranged",
+        "rank",
+        "ranked",
+        "by",
+        "direction",
+    }
+)
+
+_VALUE_LEADING_ARTICLES: Final[frozenset[str]] = frozenset({"the", "a", "an"})
+
 _FIELD_FILLERS: Final[frozenset[str]] = frozenset(
     {
         "please",
@@ -200,12 +239,42 @@ _INVALID_FIELD_WORDS: Final[frozenset[str]] = frozenset(
         "fetch",
         "select",
         "formula",
+        # Command verbs must not become the first word of a filter field. The
+        # aggregate cue that follows ("calculate average salary") is a verb
+        # phrase, not a column named "calculate average salary".
+        "calculate",
+        "calculates",
+        "calculating",
+        "compute",
+        "computes",
+        "computing",
+        "determine",
+        "determines",
+        "determining",
         # Participles after a row noun ("employees earning ...") are command
         # text, not part of a column name.
         "earning",
         "making",
         "receiving",
         "paid",
+    }
+)
+
+#: Aggregate cues are verbs in a multiword clause ("average salary in IT"),
+#: not part of a column name. A one-word field called ``total`` remains valid.
+_AGGREGATE_FIELD_CUES: Final[frozenset[str]] = frozenset(
+    {
+        "average",
+        "avg",
+        "mean",
+        "median",
+        "sum",
+        "total",
+        "count",
+        "minimum",
+        "maximum",
+        "min",
+        "max",
     }
 )
 
@@ -476,6 +545,8 @@ def _clean_field(raw: str) -> str | None:
     if len(words) > 6:
         words = words[:6]
     if any(word in _INVALID_FIELD_WORDS for word in words):
+        return None
+    if len(words) > 1 and any(word in _AGGREGATE_FIELD_CUES for word in words):
         return None
     if len(words) == 1 and words[0] in _ROW_NOUNS:
         return None
@@ -1103,6 +1174,12 @@ class _ConditionParser:
                 if relative >= 0:
                     cleaned_start = field_start + relative
                     field_end = cleaned_start + len(cleaned)
+            gap = self.text[field_end:operator_start].strip()
+            if gap and any(word not in _FIELD_FILLERS for word in gap.split()):
+                # The operator must follow the cleaned field directly, apart
+                # from harmless fillers. Otherwise unrelated clause text was
+                # silently discarded to make a fabricated field fit.
+                continue
             return _FieldMatch(
                 name=cleaned,
                 start=cleaned_start,
@@ -1225,7 +1302,8 @@ class _ConditionParser:
             if match is None:
                 break
             word = match.group(0)
-            if word in {
+            token = word.strip(".,;:!?")
+            if token in _VALUE_TRAILING_WORDS or token in {
                 "and",
                 "or",
                 "nor",
@@ -1286,11 +1364,18 @@ class _ConditionParser:
         if not words:
             return None
 
+        while (
+            len(words) > 1
+            and words[0][0].strip(".,;:!?") in _VALUE_LEADING_ARTICLES
+        ):
+            words.pop(0)
+
         end = words[-1][2]
-        original_raw = self.preprocessed.original_text(pos, end)
+        start = words[0][1]
+        original_raw = self.preprocessed.original_text(start, end)
         return _ValueMatch(
             raw=original_raw,
-            start=pos,
+            start=start,
             end=end,
             value=parse_scalar(original_raw),
         )

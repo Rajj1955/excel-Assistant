@@ -38,6 +38,34 @@ _ISO_DATE_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"^\d{4}-\d{2}-\d{2}$"
 )
 
+#: Bounded English cardinal vocabulary used only for explicit row counts. It is
+#: deliberately small and deterministic: NLU never infers a count from context.
+_NUMBER_WORDS: Final[dict[str, int]] = {
+    "zero": 0,
+    "one": 1,
+    "two": 2,
+    "three": 3,
+    "four": 4,
+    "five": 5,
+    "six": 6,
+    "seven": 7,
+    "eight": 8,
+    "nine": 9,
+    "ten": 10,
+    "eleven": 11,
+    "twelve": 12,
+    "thirteen": 13,
+    "fourteen": 14,
+    "fifteen": 15,
+    "sixteen": 16,
+    "seventeen": 17,
+    "eighteen": 18,
+    "nineteen": 19,
+    "twenty": 20,
+}
+
+COUNT_TOKEN_SOURCE: Final[str] = r"(?:\d+|" + "|".join(_NUMBER_WORDS) + r")"
+
 _QUOTED_PATTERN: Final[re.Pattern[str]] = re.compile(
     r'^(?P<quote>"|\')(?P<body>.*)(?P=quote)$'
 )
@@ -88,6 +116,18 @@ def parse_number(text: str) -> int | float | None:
     if number.is_integer():
         return int(number)
     return number
+
+
+def parse_count(text: str) -> int | None:
+    """Parse an explicit digit or bounded English cardinal row count."""
+
+    candidate = text.strip().casefold()
+    number = parse_number(candidate)
+    if isinstance(number, int) and number >= 0:
+        return number
+    if candidate in _NUMBER_WORDS:
+        return _NUMBER_WORDS[candidate]
+    return None
 
 
 def parse_iso_date(text: str) -> str | None:

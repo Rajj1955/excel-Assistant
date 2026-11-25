@@ -16,6 +16,7 @@ from typing import Final
 from excel_assistant.nlu.conditions import ConditionParseResult
 from excel_assistant.nlu.negation import NegationAnalysis
 from excel_assistant.nlu.preprocessing import PreprocessedQuery
+from excel_assistant.nlu.values import COUNT_TOKEN_SOURCE, parse_count
 from excel_assistant.schemas.nlu import (
     AggregateFunction,
     ComparisonOperator,
@@ -190,7 +191,7 @@ _SORT_BY: Final[re.Pattern[str]] = re.compile(
 )
 
 _TOP_LIMIT: Final[re.Pattern[str]] = re.compile(
-    r"\b(?P<kind>top|bottom|first|last)\s+(?P<count>\d+)\b"
+    rf"\b(?P<kind>top|bottom|first|last)\s+(?P<count>{COUNT_TOKEN_SOURCE})\b"
     r"(?:\s+(?:rows?|records?|employees?|items?|customers?|products?|entries?|people))?"
     r"(?:\s+(?:by|on)\s+(?P<field>[a-z][a-z0-9]*(?:[ _&/-][a-z0-9]+){0,4}))?",
     re.IGNORECASE,
@@ -210,6 +211,68 @@ _SUPERLATIVE_COLUMN: Final[re.Pattern[str]] = re.compile(
     r"(?:\s+(?:employees?|rows?|records?|customers?|products?|items?|people|"
     r"entries?))?",
     re.IGNORECASE,
+)
+
+#: A written-out or digit count attached to a row noun. It only supplies a
+#: sort limit when the query also carries an ordering cue such as a superlative
+#: or an explicit top/bottom phrase.
+_EXPLICIT_ROW_COUNT: Final[re.Pattern[str]] = re.compile(
+    rf"\b(?P<count>{COUNT_TOKEN_SOURCE})\s+(?:the\s+)?"
+    r"(?:rows?|records?|employees?|items?|customers?|products?|entries?|people)\b",
+    re.IGNORECASE,
+)
+
+#: Prepositional value evidence after an aggregate target. The workbook-aware
+#: planner binds these values to columns; NLU never names a column it cannot
+#: see. Sheet references and explicit `where` clauses are excluded by callers.
+_AGGREGATE_VALUE_CLAUSE: Final[re.Pattern[str]] = re.compile(
+    r"\b(?:for|in)\s+"
+    r"(?P<value>[a-z][a-z0-9]*"
+    r"(?:\s+(?!in\b|for\b|of\b|on\b|where\b|having\b|with\b|and\b|or\b)"
+    r"[a-z][a-z0-9]*){0,3})",
+    re.IGNORECASE,
+)
+
+_AGGREGATE_VALUE_STOP: Final[frozenset[str]] = frozenset(
+    {
+        "the",
+        "a",
+        "an",
+        "department",
+        "departments",
+        "location",
+        "locations",
+        "region",
+        "regions",
+        "city",
+        "cities",
+        "month",
+        "months",
+        "year",
+        "years",
+        "sheet",
+        "sheets",
+        "worksheet",
+        "worksheets",
+        "tab",
+        "tabs",
+        "workbook",
+        "sorted",
+        "sort",
+        "order",
+        "ordered",
+        "descending",
+        "ascending",
+        "where",
+        "having",
+        "with",
+        "in",
+        "for",
+        "of",
+        "on",
+        "and",
+        "or",
+    }
 )
 
 _DIRECTION_WORDS: Final[re.Pattern[str]] = re.compile(
@@ -330,6 +393,66 @@ def _extract_aggregate_targets(
     return tuple(entities)
 
 
+def _extract_aggregate_filter_values(
+    preprocessed: PreprocessedQuery,
+    aggregate_function: AggregateFunction | None,
+) -> tuple[tuple[DetectedEntity, ...], tuple[str, ...]]:
+    """Keep prepositional values after an aggregate target as evidence.
+
+    A phrase such as ``"total revenue for Bangalore in January"`` names the
+    aggregate column but leaves the filter columns to workbook-aware
+    resolution. The values are emitted; no column is invented here.
+    """
+
+    if aggregate_function is None:
+        return (), ()
+    pattern = _AGGREGATE_CUES.get(aggregate_function)
+    if pattern is None:
+        return (), ()
+
+    text = preprocessed.normalized
+    entities: list[DetectedEntity] = []
+    occupied: list[tuple[int, int]] = []
+    for match in pattern.finditer(text):
+        target = _target_after(preprocessed, match.end())
+        if target is None or target.span_end is None:
+            continue
+        target_end = target.span_end
+        for clause in _AGGREGATE_VALUE_CLAUSE.finditer(text, target_end):
+            matched = clause.group("value")
+            value, is_sheet_reference = _clean_aggregate_value(matched)
+            if value is None or is_sheet_reference:
+                continue
+            relative = matched.casefold().find(value.casefold())
+            if relative < 0:
+                continue
+            start = clause.start("value") + relative
+            end = start + len(value)
+            if _overlaps_any(start, end, occupied):
+                continue
+            occupied.append((start, end))
+            raw_value = preprocessed.original_text(start, end) or value
+            entities.append(
+                _entity(
+                    preprocessed,
+                    kind=EntityKind.VALUE,
+                    start=start,
+                    end=end,
+                    value=raw_value,
+                    confidence=0.9,
+                )
+            )
+        break
+
+    if not entities:
+        return (), ()
+    warning = (
+        "value-filter-evidence: prepositional values after an aggregate "
+        "target require workbook-aware binding; no column was invented."
+    )
+    return tuple(entities), (warning,)
+
+
 def _overlaps_any(
     start: int,
     end: int,
@@ -402,6 +525,28 @@ def _extract_sheets(preprocessed: PreprocessedQuery) -> tuple[DetectedEntity, ..
     return tuple(entities)
 
 
+def _clean_aggregate_value(text: str) -> tuple[str | None, bool]:
+    """Return the literal part of a prepositional clause and its stop reason."""
+
+    words = text.replace("_", " ").split()
+    kept: list[str] = []
+    for word in words:
+        token = word.strip(".,;:!?")
+        folded = token.casefold()
+        if folded in {"sheet", "sheets", "worksheet", "worksheets", "tab", "tabs", "workbook"}:
+            return None, True
+        if folded in _AGGREGATE_VALUE_STOP:
+            if kept:
+                break
+            continue
+        kept.append(token)
+        if len(kept) >= 4:
+            break
+    if not kept:
+        return None, False
+    return " ".join(kept), False
+
+
 def _sort_direction(text: str) -> tuple[SortDirection | None, str]:
     match = _DIRECTION_WORDS.search(text)
     if match is None:
@@ -419,7 +564,23 @@ def _clean_sort_field(text: str) -> str | None:
     words = text.strip(" ,.;:").split()
     while words and words[0] in {"the", "by", "on", "of", "for", "in"}:
         words.pop(0)
-    while words and words[-1] in {"the", "column", "field", "first"}:
+    while words and words[-1] in {
+        "the",
+        "column",
+        "field",
+        "first",
+        "in",
+        "order",
+        "ordered",
+        "sort",
+        "sorted",
+        "by",
+        "direction",
+        "descending",
+        "ascending",
+        "desc",
+        "asc",
+    }:
         words.pop()
     if not words:
         return None
@@ -492,7 +653,10 @@ def _extract_sorts(
             )
 
     for match in _TOP_LIMIT.finditer(text):
-        limit = int(match.group("count"))
+        parsed_limit = parse_count(match.group("count"))
+        if parsed_limit is None:
+            continue
+        limit = parsed_limit
         kind = match.group("kind").casefold()
         limit_direction = (
             SortDirection.DESCENDING
@@ -540,6 +704,12 @@ def _extract_sorts(
                 if direction is SortDirection.DESCENDING
                 else SuperlativeKind.LOWEST
             )
+            row_limit = 1
+            count_match = _EXPLICIT_ROW_COUNT.search(text)
+            if count_match is not None:
+                explicit_count = parse_count(count_match.group("count"))
+                if explicit_count is not None and explicit_count >= 1:
+                    row_limit = explicit_count
             if not sorts:
                 field_entity = _sort_entity(
                     preprocessed,
@@ -552,7 +722,7 @@ def _extract_sorts(
                     SortSpec(
                         field=field_entity,
                         direction=direction,
-                        limit=1,
+                        limit=row_limit,
                     )
                 )
             break
@@ -653,6 +823,11 @@ def extract_entities(
     entities.extend(conditions.field_entities)
     entities.extend(conditions.value_entities)
     entities.extend(_extract_aggregate_targets(preprocessed, aggregate_function))
+    aggregate_values, aggregate_value_warnings = _extract_aggregate_filter_values(
+        preprocessed, aggregate_function
+    )
+    entities.extend(aggregate_values)
+    warnings.extend(aggregate_value_warnings)
     entities.extend(_extract_sheets(preprocessed))
 
     sorts, sort_entities, superlative = _extract_sorts(preprocessed, intent)

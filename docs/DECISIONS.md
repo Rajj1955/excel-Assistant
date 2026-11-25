@@ -1045,3 +1045,74 @@ Step 7 production logic and Steps 0–5 remain untouched. The baseline is extend
 from 773 to 792 passing tests. The Step 8.1 audit record remains historical
 evidence and the separate remediation record is
 `docs/STEP6_1_PLAN_SHAPE_HARDENING.md`.
+
+---
+
+## D-058 - Step 9 is a thin Streamlit consumer of the one pipeline facade
+
+**Decision.** The frontend is split into `frontend/app.py` (Streamlit widgets,
+session state and rendering) and `frontend/service.py` (pure helpers). The helper
+module contains the single call to `excel_assistant.pipeline.run_query()` and
+imports no Streamlit; the app's only backend imports are the config loader, the
+shared response and workbook schemas, and the helper module. The UI uploads
+`.xlsx`/`.xlsm` bytes into a per-session temporary workspace, invokes the
+existing facade once per submission, renders the shared `AssistantResponse`
+envelope, and offers the generated workbook as a download. It offers
+`copy_only` and `in_place_with_backup`; unconditional `in_place` stays
+CLI/API-only.
+
+**Reason.** Step 9 was defined as a Streamlit consumer of the library API, not a
+second client with its own interpretation or execution logic. Keeping the
+pipeline call in a Streamlit-free helper makes the boundary testable and prevents
+the UI from growing parallel NLU, planning, validation or workbook-writing code.
+Copying uploads into a temporary workspace preserves the guarantee that the
+user's local original is never modified, even under the backup policy.
+
+**Consequence.** No backend production module changed in Step 9 itself.
+Architecture tests reject
+imports of the NLU, planning, validation, execution or workbook internals and
+direct `openpyxl`/`pandas` use in the frontend, and assert a single `run_query`
+reference in the helper layer. Clarification quick replies are informational
+labels rather than clickable actions: their values are dialogue control tokens
+and the one-shot facade has no resume argument, so the UI requires a rephrased
+free-text query. Temporary workspaces are not automatically removed because
+Streamlit has no reliable session-shutdown hook. The baseline is extended from
+792 to 838 passing tests; the implementation record is
+`docs/STEP9_STREAMLIT_FRONTEND.md`. That statement is historical for the Step 9
+change itself; the later query-binding remediation is recorded in D-059.
+
+---
+
+## D-059 - Anchored value evidence binds deterministically in planning
+
+**Decision.** When Step 3 emits value-only evidence alongside an explicit
+aggregate or sort field and no explicit condition, it labels that evidence for
+workbook-aware binding rather than as an unresolved filter field. The planner
+first resolves the explicit field, then binds each surviving literal by exact
+case-insensitive match against sampled values of columns in that field's
+worksheet. One match becomes an equality predicate; several literals for the
+same column become membership. Zero matches, multiple candidate columns and a
+missing worksheet are typed planning rejections. No candidate is chosen by sheet
+order, semantic score or invented header name. The planner still never reads the
+raw query, and only a rules-origin `PROCEED` can reach this path.
+
+**Reason.** Live multi-sheet requests such as "average salary ... in the IT
+department", "employees in Bangalore sorted by salary" and "total revenue for
+Bangalore in January" name an aggregate or sort column but leave the filter
+column implicit. NLU cannot see the workbook, so inventing a field there would
+guess; the workbook-aware planner is the intended consumer of this evidence. A
+sort/aggregate field fixes the worksheet, and sampled values make the binding
+deterministic and auditable.
+
+**Consequence.** D-030 and D-044 remain absolute for genuinely unanchored value
+evidence: `unresolved-filter-field` and `missing-value-filter` still force
+clarification, and semantic fallback never downgrades them. Explicit predicates
+are never rebound; an explicit ambiguous field is still rejected. The frontend
+is unchanged and still makes one `run_query()` call per submission. Written-out
+cardinals in explicit top/superlative phrases become bounded row limits while a
+bare superlative remains one row. This remediation extends the suite from 838 to
+876 passing tests and is additive to the Step 9 baseline. Three real
+Streamlit/Playwright checks are opt-in and skipped by default because they need
+a browser binary and a caller-supplied workbook; they cover upload, visible
+values/rows, downloaded contents, console/page errors, source workbook hash,
+cleared uploads and cancellation.
