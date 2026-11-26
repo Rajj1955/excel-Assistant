@@ -1,4 +1,4 @@
-"""Deterministic Phase 1 Excel formula generation (Step 7).
+"""Deterministic Excel formula generation (Step 7 and Phase 2 lookups).
 
 This module is a pure execution-boundary consumer: it accepts only a
 :class:`~excel_assistant.schemas.planning.ValidatedPlan` token, never a raw
@@ -8,8 +8,8 @@ returned.
 
 Design rules:
 
-* only Phase 1 node shapes are understood; anything else raises a typed error
-  instead of being approximated;
+* Phase 1 scalar shapes and Checkpoint 2 exact scalar lookups are understood;
+  anything else raises a typed error instead of being approximated;
 * every function emitted is validated for arity, name and compatibility
   profile;
 * no workbook file is opened and no value is computed here.
@@ -23,7 +23,8 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from datetime import date, datetime, time
 from dataclasses import dataclass
 from typing import Final
 
@@ -48,6 +49,8 @@ from excel_assistant.schemas.plan import (
     FieldRef,
     FilterGroup,
     FilterNode,
+    LookupMode,
+    LookupNode,
     ScanNode,
     SortNode,
     WriteContent,
@@ -123,6 +126,7 @@ _ALLOWED_NODES: Final[tuple[type[object], ...]] = (
     EmitNode,
     SortNode,
     WriteNode,
+    LookupNode,
 )
 
 _A1_TOKEN_RE: Final[re.Pattern[str]] = re.compile(
@@ -583,6 +587,21 @@ class _PlanShape:
 
 
 @dataclass(frozen=True)
+class _LookupShape:
+    scan: ScanNode
+    lookup: LookupNode
+    emit: EmitNode
+
+
+@dataclass(frozen=True)
+class _LookupLiteral:
+    """Exact-match literal plus a strict, row-aligned match count."""
+
+    expression: str
+    count_expression: str
+
+
+@dataclass(frozen=True)
 class _Bounds:
     start_row: int
     end_row: int
@@ -603,8 +622,227 @@ def _filter_expression(node: FilterNode) -> Condition | FilterGroup | None:
     return FilterGroup(operator=node.combine, conditions=node.conditions)
 
 
-def _analyze_plan(nodes: tuple[object, ...]) -> _PlanShape | None:
-    """Validate the supported Phase 1 node shapes and locate key nodes."""
+def _lookup_date_parts(value: str, *, field: str) -> tuple[int, int, int, int, int, float]:
+    """Parse a planner-issued ISO date/datetime literal into Excel date parts."""
+
+    text = value.strip()
+    try:
+        parsed = (
+            datetime.fromisoformat(text)
+            if "T" in text or " " in text
+            else datetime.combine(date.fromisoformat(text), time.min)
+        )
+    except ValueError as exc:
+        raise _formula_error(
+            f"Lookup value {value!r} is not a valid ISO date literal",
+            reason="invalid-lookup-date",
+            field=field,
+            value=value,
+        ) from exc
+    return (
+        parsed.year,
+        parsed.month,
+        parsed.day,
+        parsed.hour,
+        parsed.minute,
+        parsed.second + parsed.microsecond / 1_000_000,
+    )
+
+
+def _check_lookup_literal_kind(
+    value: object,
+    column_type: ColumnType | None,
+    *,
+    field: str,
+) -> None:
+    """Reject literals whose Python type clashes with the resolved column."""
+
+    if column_type is None:
+        return
+    valid = True
+    if column_type is ColumnType.NUMERIC:
+        try:
+            valid = (
+                not isinstance(value, bool)
+                and isinstance(value, (int, float))
+                and math.isfinite(float(value))
+            )
+        except OverflowError:
+            valid = False
+    elif column_type is ColumnType.TEXT:
+        valid = isinstance(value, str)
+    elif column_type is ColumnType.DATE:
+        valid = isinstance(value, str)
+    elif column_type is ColumnType.BOOLEAN:
+        valid = isinstance(value, bool)
+    if not valid:
+        raise _formula_error(
+            f"Lookup value {value!r} is not valid for a {column_type.value} field",
+            reason="invalid-lookup-value",
+            field=field,
+            column_type=column_type.value,
+        )
+
+
+def _lookup_literal(
+    node: LookupNode,
+    context: "_FormulaContext",
+    note: Callable[[str], str],
+) -> _LookupLiteral:
+    """Build the exact literal and a strict, error-safe duplicate guard."""
+
+    value = node.lookup_value
+    if value is None:
+        raise _formula_error(
+            f"Lookup node {node.id!r} has no literal lookup value",
+            reason="missing-lookup-value",
+            node=node.id,
+        )
+    column = context.schema.column_by_key(node.lookup_field.key)
+    column_type = getattr(column, "data_type", None)
+    _check_lookup_literal_kind(value, column_type, field=node.lookup_field.key)
+    key_range = context.field_range(node.lookup_field)
+
+    if isinstance(value, bool):
+        boolean_literal = note("TRUE" if value else "FALSE")
+        token = f"{boolean_literal}()"
+        count = (
+            f"SUMPRODUCT(--{note('ISLOGICAL')}({key_range}),"
+            f"--{note('ISNUMBER')}({note('MATCH')}({key_range},"
+            f"{{{boolean_literal}}},0)))"
+        )
+        return _LookupLiteral(token, count)
+
+    if isinstance(value, (int, float)):
+        if isinstance(value, float) and not math.isfinite(value):
+            raise _formula_error(
+                f"Lookup value {value!r} is not finite",
+                reason="invalid-lookup-value",
+                node=node.id,
+            )
+        token = _format_number(value)
+        is_number = note("ISNUMBER")
+        match = note("MATCH")
+        count = (
+            f"SUMPRODUCT(--{is_number}({key_range}),"
+            f"--{is_number}({match}({key_range},{{{token}}},0)))"
+        )
+        return _LookupLiteral(token, count)
+
+    if isinstance(value, str):
+        if column_type is ColumnType.DATE:
+            year, month, day, hour, minute, second = _lookup_date_parts(
+                value, field=node.lookup_field.key
+            )
+            token = f"{note('DATE')}({year},{month},{day})"
+            if (hour, minute, second) != (0, 0, 0.0):
+                token += (
+                    f"+{note('TIME')}({hour},{minute},{_format_number(second)})"
+                )
+            is_number = note("ISNUMBER")
+            match = note("MATCH")
+            choose = note("CHOOSE")
+            count = (
+                f"SUMPRODUCT(--{is_number}({key_range}),"
+                f"--{is_number}({match}({key_range},"
+                f"{choose}({{1}},{token}),0)))"
+            )
+            return _LookupLiteral(token, count)
+
+        if any(char in value for char in _CRITERIA_WILDCARDS):
+            raise _formula_error(
+                f"Lookup value {value!r} uses Excel wildcard syntax and cannot "
+                "represent an exact literal match",
+                reason="unsupported-lookup-text",
+                node=node.id,
+                value=value,
+            )
+        token = '"' + value.replace('"', '""').upper() + '"'
+        upper = note("UPPER")
+        count = (
+            f"SUMPRODUCT(--{note('ISTEXT')}({key_range}),"
+            f"--{note('ISNUMBER')}({note('MATCH')}({upper}({key_range}),"
+            f"{{{token}}},0)))"
+        )
+        return _LookupLiteral(token, count)
+
+    raise _formula_error(
+        f"Lookup value {type(value).__name__} is not an Excel literal",
+        reason="invalid-lookup-value",
+        node=node.id,
+        value_type=type(value).__name__,
+    )
+
+
+def _lookup_formula(
+    shape: _LookupShape,
+    context: "_FormulaContext",
+    config: AppConfig,
+    note: Callable[[str], str],
+) -> str:
+    """Generate a strict exact-match formula for one validated lookup."""
+
+    node = shape.lookup
+    if node.approximate:
+        raise _formula_error(
+            "Approximate lookup is not supported by formula generation",
+            reason="lookup-approximate",
+            node=node.id,
+        )
+
+    literal = _lookup_literal(node, context, note)
+    key_range = context.field_range(node.lookup_field)
+    return_range = context.field_range(node.return_field)
+
+    if node.mode is LookupMode.VLOOKUP:
+        key_column = context._column_letter(node.lookup_field)
+        return_column = context._column_letter(node.return_field)
+        key_index = column_index_from_string(key_column)
+        return_index = column_index_from_string(return_column)
+        if return_index < key_index:
+            raise _formula_error(
+                "VLOOKUP requires the return column to be at or right of the key",
+                reason="invalid-lookup-layout",
+                node=node.id,
+                lookup_field=node.lookup_field.key,
+                return_field=node.return_field.key,
+            )
+        table_range = context._qualified(key_column, return_column)
+        base = (
+            f"{note('VLOOKUP')}({literal.expression},{table_range},"
+            f"{return_index - key_index + 1},0)"
+        )
+    elif node.mode is LookupMode.XLOOKUP:
+        base = (
+            f"{note('XLOOKUP')}({literal.expression},{key_range},"
+            f"{return_range},,0)"
+        )
+    elif node.mode is LookupMode.INDEX_MATCH:
+        match = f"{note('MATCH')}({literal.expression},{key_range},0)"
+        base = f"{note('INDEX')}({return_range},{match})"
+    else:  # pragma: no cover - schema discriminator limits node modes
+        raise _formula_error(
+            f"Unsupported lookup mode {node.mode!r}",
+            reason="unsupported-lookup-mode",
+            node=node.id,
+        )
+
+    # The count guard mirrors the evaluator: text is case-insensitive but
+    # strictly text, numbers/dates are strictly numeric, and error cells do not
+    # participate in matching. Type-gated MATCH inside SUMPRODUCT evaluates
+    # elementwise under both legacy and dynamic-array Excel entry; IFERROR in
+    # this position would implicitly intersect under normal .Formula entry.
+    # More than one exact match is ambiguous, zero matches are #N/A, and a blank
+    # matched return is surfaced as empty text.
+    guard = literal.count_expression
+    return (
+        f"=IF({guard}>1,#VALUE!,IF({guard}=0,{note('NA')}(),"
+        f"IF({base}=\"\",\"\",{base})))"
+    )
+
+
+def _analyze_plan(nodes: tuple[object, ...]) -> _PlanShape | _LookupShape | None:
+    """Validate the supported Phase 1 and exact-lookup node shapes."""
 
     for node in nodes:
         if not isinstance(node, _ALLOWED_NODES):
@@ -621,12 +859,57 @@ def _analyze_plan(nodes: tuple[object, ...]) -> _PlanShape | None:
     sorts = tuple(node for node in nodes if isinstance(node, SortNode))
     emits = tuple(node for node in nodes if isinstance(node, EmitNode))
     writes = tuple(node for node in nodes if isinstance(node, WriteNode))
+    lookups = tuple(node for node in nodes if isinstance(node, LookupNode))
     if len(scans) != 1:
         raise _execution_error(
             "Formula generation requires exactly one scan node",
             reason="unsupported-node-sequence",
             scan_count=len(scans),
         )
+    if lookups:
+        if len(lookups) != 1:
+            raise _execution_error(
+                "Formula generation requires exactly one lookup node",
+                reason="unsupported-node-sequence",
+                lookup_count=len(lookups),
+            )
+        forbidden = tuple(
+            node.id
+            for node in nodes
+            if isinstance(node, (FilterNode, AggregateNode, SortNode, WriteNode))
+        )
+        if forbidden:
+            raise _execution_error(
+                "Lookup formula generation rejects filter, sort, aggregate and write nodes",
+                reason="unsupported-node-sequence",
+                node=forbidden[0],
+                forbidden_nodes=forbidden,
+            )
+        if len(emits) != 1 or emits[0].kind is not EmitKind.VALUE:
+            raise _execution_error(
+                "Lookup formula generation requires exactly one value emit node",
+                reason="unsupported-node-sequence",
+                emit_count=len(emits),
+            )
+        lookup = lookups[0]
+        emit = emits[0]
+        emit_index = nodes.index(emit)
+        if emit_index == 0 or emit_index != len(nodes) - 1:
+            raise _execution_error(
+                "A lookup emit must be the terminal node after its lookup",
+                reason="unsupported-node-sequence",
+                node=emit.id,
+            )
+        source_id = emit.source_node or nodes[emit_index - 1].id
+        if source_id != lookup.id or nodes.index(lookup) != emit_index - 1:
+            raise _execution_error(
+                "A lookup emit must source its immediately preceding lookup node",
+                reason="unsupported-node-sequence",
+                node=emit.id,
+                source=source_id,
+                lookup=lookup.id,
+            )
+        return _LookupShape(scan=scans[0], lookup=lookup, emit=emit)
     if len(filters) > 1:
         raise _execution_error(
             "Formula generation supports at most one filter node",
@@ -726,7 +1009,7 @@ class _FormulaContext:
 
     def __init__(
         self,
-        shape: _PlanShape,
+        shape: _PlanShape | _LookupShape,
         schema: WorkbookSchema,
         reference_values: Mapping[str, object] | None,
     ) -> None:
@@ -1050,7 +1333,7 @@ def generate_formula(
     registry: FunctionRegistry | None = None,
     reference_values: Mapping[str, object] | None = None,
 ) -> FormulaSpec | None:
-    """Generate a linted :class:`FormulaSpec` for a validated Phase 1 plan.
+    """Generate a linted :class:`FormulaSpec` for a validated plan.
 
     Returns ``None`` when the plan emits a table or writes static values,
     because neither needs an Excel formula. Unsupported node shapes raise a
@@ -1064,6 +1347,35 @@ def generate_formula(
         return None
 
     context = _FormulaContext(shape, schema, reference_values)
+
+    used: list[str] = []
+
+    def note(name: str) -> str:
+        function = _compatibility_checked(name, config)
+        used.append(function)
+        return function
+
+    if isinstance(shape, _LookupShape):
+        formula = _lookup_formula(shape, context, config, note)
+        functions_used = lint_formula(formula, config, registry=registry)
+        profile = config.formula.compatibility
+        explanation = (
+            f"Generated exact {shape.lookup.mode.value.upper()} lookup over "
+            f"{context.sheet_name!r} with strict scalar matching; duplicate "
+            "matches produce #VALUE!, missing matches produce #N/A and blank "
+            "returns produce empty text; "
+            f"compatibility profile: {profile.value}; "
+            f"functions checked: {', '.join(functions_used) or 'none'}."
+        )
+        return FormulaSpec(
+            formula=formula,
+            target_sheet=context.sheet_name,
+            target_cell=None,
+            explanation=explanation,
+            functions_used=functions_used,
+            compatibility=profile,
+        )
+
     aggregate_function = shape.aggregate.function
     if aggregate_function not in _IFS_FUNCTIONS:  # pragma: no cover - enum guard
         raise _execution_error(
@@ -1072,13 +1384,6 @@ def generate_formula(
         )
     ifs_name = _IFS_FUNCTIONS[aggregate_function]
     plain_name = _PLAIN_FUNCTIONS[aggregate_function]
-
-    used: list[str] = []
-
-    def note(name: str) -> str:
-        function = _compatibility_checked(name, config)
-        used.append(function)
-        return function
 
     expression = shape.filter_expression
     if expression is None:

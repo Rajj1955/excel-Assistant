@@ -15,6 +15,7 @@ from excel_assistant.schemas.plan import (
     EmitKind,
     EmitNode,
     FilterNode,
+    LookupNode,
     OperationPlan,
     ScanNode,
     SortNode,
@@ -53,8 +54,8 @@ def _call_name(node: ast.Call) -> str:
     return ""
 
 
-def test_planner_and_execution_share_the_phase_one_node_vocabulary() -> None:
-    expected = frozenset(
+def test_planner_and_execution_node_vocabulary_boundaries() -> None:
+    phase_one = frozenset(
         {
             "ScanNode",
             "FilterNode",
@@ -64,11 +65,32 @@ def test_planner_and_execution_share_the_phase_one_node_vocabulary() -> None:
             "WriteNode",
         }
     )
+    planner_nodes = phase_one | {"LookupNode"}
+    phase_two_nodes = phase_one | {"LookupNode"}
+    later_nodes = frozenset({"JoinNode", "ChartNode", "PivotNode"})
 
-    assert _imported_plan_nodes(PLANNING_ROOT / "planner.py") == expected
-    assert _imported_plan_nodes(EXECUTION_ROOT / "evaluator.py") == expected
-    assert _imported_plan_nodes(FORMULA_ROOT / "generator.py") == expected
-    assert {node.__name__ for node in _ALLOWED_NODES} == expected
+    assert _imported_plan_nodes(PLANNING_ROOT / "planner.py") == planner_nodes
+    assert _imported_plan_nodes(EXECUTION_ROOT / "evaluator.py") == phase_two_nodes
+    assert _imported_plan_nodes(FORMULA_ROOT / "generator.py") == phase_two_nodes
+    assert {node.__name__ for node in _ALLOWED_NODES} == phase_two_nodes
+    assert not phase_two_nodes & later_nodes
+
+
+def test_evaluator_never_reads_generated_formula_text() -> None:
+    tree = ast.parse((EXECUTION_ROOT / "evaluator.py").read_text(encoding="utf-8"))
+    offenders: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and (node.module or "").startswith(
+            "excel_assistant.formula"
+        ):
+            offenders.append("formula import")
+        if isinstance(node, ast.Call) and _call_name(node) in {
+            "generate_formula",
+            "generate_formula_spec",
+            "lint_formula",
+        }:
+            offenders.append(_call_name(node))
+    assert offenders == []
 
 
 def test_planning_has_no_dynamic_import_or_hidden_reads() -> None:
@@ -148,7 +170,7 @@ def test_execution_boundary_helper_rejects_unvalidated_plans() -> None:
     assert not isinstance(raw, ValidatedPlan)
 
 
-def test_emit_source_capabilities_match_the_phase_one_shape_matrix() -> None:
+def test_emit_source_capabilities_match_the_phase_shape_matrix() -> None:
     """The validator's source kinds mirror evaluator frames/scalar storage."""
 
     assert validation._SCALAR_SOURCE_TYPES == (AggregateNode,)
@@ -159,9 +181,9 @@ def test_emit_source_capabilities_match_the_phase_one_shape_matrix() -> None:
         SortNode,
     )
     assert set(validation._EMIT_SOURCE_TYPES) == set(EmitKind)
-    assert (
-        validation._EMIT_SOURCE_TYPES[EmitKind.VALUE]
-        == validation._SCALAR_SOURCE_TYPES
+    assert validation._EMIT_SOURCE_TYPES[EmitKind.VALUE] == (
+        AggregateNode,
+        LookupNode,
     )
     assert (
         validation._EMIT_SOURCE_TYPES[EmitKind.TABLE]
@@ -171,5 +193,8 @@ def test_emit_source_capabilities_match_the_phase_one_shape_matrix() -> None:
         validation._EMIT_SOURCE_TYPES[EmitKind.FORMULA]
         == validation._SCALAR_SOURCE_TYPES
     )
-    for allowed in validation._EMIT_SOURCE_TYPES.values():
+    assert not set(validation._LOOKUP_VALUE_SOURCE_TYPES) & set(
+        validation._EMIT_SOURCE_TYPES[EmitKind.FORMULA]
+    )
+    for allowed in validation._EMIT_SOURCE_TYPES[EmitKind.TABLE], validation._EMIT_SOURCE_TYPES[EmitKind.FORMULA]:
         assert set(allowed).issubset(validation._TABLE_SOURCE_TYPES)

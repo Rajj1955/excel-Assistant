@@ -25,6 +25,7 @@ from excel_assistant.config import AppConfig, ConfidenceConfig, load_config
 from excel_assistant.errors import QueryTooComplexError
 from excel_assistant.nlu.conditions import ConditionParseResult, parse_conditions
 from excel_assistant.nlu.entities import EntityExtraction, extract_entities
+from excel_assistant.nlu.lookups import parse_lookup_evidence
 from excel_assistant.nlu.negation import NegationAnalysis, detect_negation
 from excel_assistant.nlu.preprocessing import PreprocessedQuery, preprocess_query
 from excel_assistant.nlu.values import COUNT_TOKEN_SOURCE
@@ -32,8 +33,10 @@ from excel_assistant.schemas.nlu import (
     AggregateFunction,
     EntityKind,
     Intent,
+    ModifierSpec,
     NLULayer,
     NLUResult,
+    NegationScope,
 )
 
 
@@ -673,6 +676,44 @@ def _anchored_value_warnings(
     )
 
 
+_OPERATION_NEGATED_WARNING: Final[str] = (
+    "operation-negated: the user negated the requested operation; it "
+    "must not be executed without explicit confirmation."
+)
+
+_LOOKUP_ACTION_PATTERN: Final[re.Pattern[str]] = re.compile(
+    r"^(?:vlookup|xlookup|index\s*[- ]?match|look\s+up|lookup|match)\b",
+    re.IGNORECASE,
+)
+
+
+def _lookup_negation_modifier(
+    preprocessed: PreprocessedQuery,
+    negation: NegationAnalysis,
+    decision: IntentDecision,
+    modifiers: ModifierSpec,
+) -> ModifierSpec:
+    """Treat a negation cue directly before a lookup action as operation scope.
+
+    The general negation classifier only knows Phase 1 action verbs. Lookup
+    verbs are recognised here without changing that shared classifier, so a
+    negated lookup is still blocked and is never silently executed.
+    """
+
+    if decision.intent is not Intent.LOOKUP or modifiers.negated:
+        return modifiers
+    for marker in negation.markers:
+        remainder = preprocessed.normalized[marker.end :].lstrip()
+        if _LOOKUP_ACTION_PATTERN.match(remainder) is not None:
+            return ModifierSpec(
+                negated=True,
+                negation_scope=NegationScope.OPERATION,
+                superlative=modifiers.superlative,
+                comparison=modifiers.comparison,
+            )
+    return modifiers
+
+
 class RuleEngine:
     """Rules-only NLU front end."""
 
@@ -715,12 +756,29 @@ class RuleEngine:
             negation=negation,
             conditions=conditions,
         )
+        lookup = (
+            parse_lookup_evidence(preprocessed)
+            if decision.intent is Intent.LOOKUP
+            else None
+        )
+        modifiers = _lookup_negation_modifier(
+            preprocessed,
+            negation,
+            decision,
+            entity_extraction.modifiers,
+        )
 
         warnings: list[str] = []
         warnings.extend(conditions.warnings)
         warnings.extend(decision.warnings)
         warnings.extend(decision.ambiguities)
         warnings.extend(entity_extraction.warnings)
+        if lookup is not None:
+            warnings.extend(lookup.warnings)
+        if modifiers.negated and not any(
+            warning.startswith("operation-negated:") for warning in warnings
+        ):
+            warnings.append(_OPERATION_NEGATED_WARNING)
         warnings = list(
             _anchored_value_warnings(
                 tuple(warnings),
@@ -744,7 +802,8 @@ class RuleEngine:
             conditions=() if is_schema else conditions.conditions,
             condition_group=None if is_schema else conditions.condition_group,
             sorts=() if is_schema else entity_extraction.sorts,
-            modifiers=entity_extraction.modifiers,
+            modifiers=modifiers,
+            lookup=lookup.spec if lookup is not None else None,
             layer=NLULayer.RULES,
             warnings=_dedupe(warnings),
         )

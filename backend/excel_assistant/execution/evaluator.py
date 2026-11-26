@@ -1,6 +1,7 @@
 """Independent, pandas-backed evaluation of validated operation plans.
 
-Execution never asks Excel to calculate anything. The plan is admitted through
+Execution never asks Excel to calculate anything and never reads generated
+formula text. The plan is admitted through
 :func:`~excel_assistant.schemas.planning.require_validated_plan`, worksheet
 values come from the cached-value view of the source, and every scalar is
 wrapped in an :class:`~excel_assistant.schemas.execution.IndependentValue` that
@@ -36,6 +37,7 @@ from excel_assistant.schemas.plan import (
     FieldRef,
     FilterGroup,
     FilterNode,
+    LookupNode,
     ScanNode,
     SortNode,
     WriteNode,
@@ -196,6 +198,9 @@ def evaluate_plan(
             elif isinstance(node, SortNode):
                 current = _source_frame(state, node.id, getattr(node, "source_node", None))
                 state.frames[node.id] = _sort_frame(state, node, current)
+            elif isinstance(node, LookupNode):
+                current = _source_frame(state, node.id, None)
+                state.node_values[node.id] = _evaluate_lookup(state, node, current)
             elif isinstance(node, EmitNode):
                 source_id = node.source_node or state.previous_id
                 if source_id is None:
@@ -450,6 +455,135 @@ def _first_error(series: pd.Series) -> str | None:
         if _is_excel_error(value):
             return str(value).strip().upper()
     return None
+
+
+def _lookup_error(reason: str, message: str, **details: object) -> ExecutionError:
+    error = ExecutionError(message, details={"reason": reason, **details})
+    error.code = reason
+    return error
+
+
+def _lookup_kind(node: LookupNode, column: ColumnMeta | None) -> str:
+    """Classify a literal without coercing number, text, date or boolean."""
+
+    value = node.lookup_value
+    if value is None:
+        raise _lookup_error(
+            "lookup-invalid-value",
+            f"lookup node {node.id!r} has no literal lookup value",
+            node=node.id,
+        )
+    if isinstance(value, (bool, np.bool_)):
+        return "boolean"
+    if isinstance(value, (int, float, np.integer, np.floating)):
+        try:
+            finite = math.isfinite(float(value))
+        except OverflowError:
+            finite = False
+        if not finite:
+            raise _lookup_error(
+                "lookup-invalid-value",
+                f"lookup node {node.id!r} has a non-finite numeric value",
+                node=node.id,
+            )
+        return "number"
+    if isinstance(value, str):
+        if column is not None and column.data_type is ColumnType.DATE:
+            return "date"
+        if any(char in value for char in _CRITERIA_WILDCARDS):
+            raise _lookup_error(
+                "lookup-unsupported-text",
+                f"lookup value {value!r} uses Excel wildcard syntax",
+                node=node.id,
+                value=value,
+            )
+        return "text"
+    raise _lookup_error(
+        "lookup-invalid-value",
+        f"lookup node {node.id!r} has an unsupported literal type "
+        f"{type(value).__name__}",
+        node=node.id,
+        value_type=type(value).__name__,
+    )
+
+
+def _lookup_cell_matches(kind: str, literal: object, cell: object) -> bool:
+    if _is_excel_error(cell) or cell is None or cell is pd.NA:
+        return False
+    if isinstance(cell, (float, np.floating)) and math.isnan(float(cell)):
+        return False
+
+    if kind == "text":
+        return (
+            isinstance(cell, str)
+            and cell.upper() == str(literal).upper()
+        )
+    if kind == "number":
+        if isinstance(cell, (bool, np.bool_)) or not isinstance(
+            cell, (int, float, np.integer, np.floating)
+        ):
+            return False
+        try:
+            return math.isfinite(float(cell)) and float(cell) == float(literal)
+        except OverflowError:
+            return False
+    if kind == "boolean":
+        return isinstance(cell, (bool, np.bool_)) and bool(cell) == bool(literal)
+    if kind == "date":
+        try:
+            expected = _parse_iso_date(str(literal))
+        except ExecutionError as exc:
+            raise _lookup_error(
+                "lookup-invalid-value",
+                f"lookup value {literal!r} is not a valid ISO date literal",
+                value=literal,
+            ) from exc
+        if isinstance(cell, datetime):
+            return cell == expected
+        if isinstance(cell, date):
+            return datetime.combine(cell, time.min) == expected
+        return False
+    return False  # pragma: no cover - guarded by _lookup_kind
+
+
+def _evaluate_lookup(
+    state: _State,
+    node: LookupNode,
+    frame: pd.DataFrame,
+) -> IndependentValue:
+    """Resolve an exact scalar lookup directly from worksheet values."""
+
+    if node.approximate:
+        raise _lookup_error(
+            "lookup-approximate",
+            f"lookup node {node.id!r} requires approximate matching",
+            node=node.id,
+        )
+    lookup_column, lookup_label = _resolve_field(state, node.lookup_field, node.id)
+    _, return_label = _resolve_field(state, node.return_field, node.id)
+    kind = _lookup_kind(node, lookup_column)
+    literal = node.lookup_value
+    matches = [
+        index
+        for index, cell in enumerate(frame[lookup_label])
+        if _lookup_cell_matches(kind, literal, cell)
+    ]
+    if len(matches) > 1:
+        raise _lookup_error(
+            "lookup-ambiguous",
+            f"lookup node {node.id!r} found {len(matches)} exact matches",
+            node=node.id,
+            match_count=len(matches),
+            value=repr(literal),
+        )
+    if not matches:
+        raise _lookup_error(
+            "lookup-no-match",
+            f"lookup node {node.id!r} found no exact match",
+            node=node.id,
+            value=repr(literal),
+        )
+    return _to_independent(frame[return_label].iloc[matches[0]])
 
 
 def _aggregate(state: _State, node: AggregateNode, frame: pd.DataFrame) -> IndependentValue:

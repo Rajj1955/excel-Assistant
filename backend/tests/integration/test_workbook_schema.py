@@ -385,7 +385,9 @@ def test_mixed_data_types_are_unknown_and_warned(tmp_path: Path) -> None:
     assert schema.is_reliable is True
 
 
-def test_excel_error_values_are_unknown_not_text_or_zero(tmp_path: Path) -> None:
+def test_excel_error_values_are_preserved_but_do_not_set_column_type(
+    tmp_path: Path,
+) -> None:
     workbook = Workbook()
     worksheet = workbook.active
     worksheet.title = "Errors"
@@ -400,15 +402,17 @@ def test_excel_error_values_are_unknown_not_text_or_zero(tmp_path: Path) -> None
     sheet = schema.sheets[0]
     by_letter = {column.column_letter: column for column in sheet.columns}
 
-    assert by_letter["A"].data_type is ColumnType.UNKNOWN
+    assert by_letter["A"].data_type is ColumnType.NUMERIC
     assert by_letter["A"].samples == ("#DIV/0!", 4)
     assert by_letter["B"].data_type is ColumnType.UNKNOWN
     assert "excel-error-values" in warning_codes(sheet)
+    assert "mixed-data-types" not in warning_codes(sheet)
     assert "unknown-data-type" not in warning_codes(sheet)
     assert schema.is_reliable is True
     error_warning = next(
         warning for warning in sheet.warnings if warning.code == "excel-error-values"
     )
+    assert "excluded from type inference" in error_warning.message
     assert "never as text or zero" in error_warning.message
     assert "A, B" in error_warning.message
 

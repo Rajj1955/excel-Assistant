@@ -60,6 +60,19 @@ class AggregateFunction(StrEnum):
     MAX = "max"
 
 
+class LookupMethod(StrEnum):
+    """Exact-match lookup methods whose evidence Phase 2 can consume.
+
+    This is deliberately an NLU-layer contract: the plan-layer ``LookupMode``
+    remains the executable vocabulary and is mapped from this enum by the
+    planner. Keeping the two separate avoids a schema import cycle.
+    """
+
+    VLOOKUP = "vlookup"
+    XLOOKUP = "xlookup"
+    INDEX_MATCH = "index_match"
+
+
 class EntityKind(StrEnum):
     COLUMN = "column"
     SHEET = "sheet"
@@ -330,6 +343,26 @@ class SortSpec(BaseModel):
     limit: int | None = Field(default=None, ge=1)
 
 
+class LookupSpec(BaseModel):
+    """Structured lookup evidence for the planner.
+
+    Fields remain unresolved :class:`DetectedEntity` values so the workbook
+    resolver keeps sole authority over physical columns and sheets. A missing
+    lookup value is represented by ``None``; an explicitly supplied empty
+    string remains ``""`` and must not be collapsed into a missing value.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    mode: LookupMethod | None = None
+    lookup_value: ScalarLiteral = None
+    lookup_field: DetectedEntity | None = None
+    return_field: DetectedEntity | None = None
+    sheet: DetectedEntity | None = None
+    approximate: bool = False
+    warnings: tuple[str, ...] = ()
+
+
 class CandidateMatch(BaseModel):
     """One candidate considered by the workbook-aware resolver."""
 
@@ -408,6 +441,7 @@ class NLUResult(BaseModel):
     condition_group: ConditionGroup | None = None
     sorts: tuple[SortSpec, ...] = ()
     modifiers: ModifierSpec = Field(default_factory=ModifierSpec)
+    lookup: LookupSpec | None = None
     resolutions: tuple[ResolvedEntity, ...] = ()
     traces: tuple[ResolutionTrace, ...] = ()
     layer: NLULayer = NLULayer.RULES

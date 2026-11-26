@@ -25,6 +25,10 @@ from excel_assistant.schemas.plan import (
     EmitNode,
     FieldRef,
     FilterNode,
+    JoinHow,
+    JoinNode,
+    LookupMode,
+    LookupNode,
     OperationPlan,
     ScanNode,
     SortKey,
@@ -33,13 +37,24 @@ from excel_assistant.schemas.plan import (
     WriteNode,
 )
 from excel_assistant.schemas.planning import PlanRejectionReason
-from tests.planning_helpers import make_schema
+from excel_assistant.schemas.workbook import ColumnType
+from tests.planning_helpers import config_with_phase, make_column, make_schema
 
 pytestmark = pytest.mark.unit
 
 
 def _field(header: str = "salary", letter: str = "A") -> FieldRef:
     return FieldRef(key=f"Employees!{letter}", sheet="Employees", header=header)
+
+
+def _lookup_schema() -> Any:
+    return make_schema(
+        (
+            make_column("A", "employee id", ColumnType.NUMERIC, index=0),
+            make_column("B", "salary", ColumnType.NUMERIC, index=1),
+            make_column("C", "region", ColumnType.TEXT, index=2),
+        )
+    )
 
 
 def _plan(*nodes: Any, query: str = "test query") -> OperationPlan:
@@ -369,27 +384,34 @@ def test_validate_plan_rejects_future_phase_node(config: AppConfig) -> None:
     assert error.details["current_phase"] == 1
 
 
-def test_validate_plan_rejects_lookup_node_even_when_phase_is_enabled(
+def test_validate_plan_accepts_exact_lookup_when_phase_is_enabled(
     config: AppConfig,
 ) -> None:
     from excel_assistant.schemas.plan import LookupMode, LookupNode
 
-    phase_two = config.model_copy(
-        update={"phase": config.phase.model_copy(update={"current_phase": 2})}
-    )
+    phase_two = config_with_phase(config, 2)
     plan = _plan(
         ScanNode(id="scan1", sheet="Employees"),
         LookupNode(
             id="lookup1",
             mode=LookupMode.VLOOKUP,
-            lookup_value="A",
-            lookup_field=_field(),
-            return_field=_field("region", "B"),
+            lookup_value=101,
+            lookup_field=_field("employee id", "A"),
+            return_field=_field("salary", "B"),
         ),
+        EmitNode(id="emit1", kind=EmitKind.VALUE, source_node="lookup1"),
     )
-    error = _failure(plan, phase_two, make_schema())
-    assert error.details["reason"] == PlanRejectionReason.PHASE_GATED.value
-    assert "not supported by the Step 6" in error.message
+    schema = make_schema(
+        (
+            make_column("A", "employee id", ColumnType.NUMERIC, index=0),
+            make_column("B", "salary", ColumnType.NUMERIC, index=1),
+        )
+    )
+
+    validated = validate_plan(plan, phase_two, schema)
+
+    assert validated.plan is plan
+    assert validated.node_kinds() == ("scan", "lookup", "emit")
 
 
 def test_validate_plan_rejects_unreliable_schema(config: AppConfig) -> None:
@@ -527,3 +549,257 @@ def test_validation_reasons_are_stable(config: AppConfig) -> None:
     reasons = validation_reasons(error)
     assert len(reasons) == 1
     assert reasons[0].startswith(f"{PlanRejectionReason.INVALID_OPERATOR.value}: ")
+
+
+def _lookup_plan(
+    *,
+    mode: LookupMode = LookupMode.VLOOKUP,
+    value: object = 101,
+    lookup_field: FieldRef | None = None,
+    return_field: FieldRef | None = None,
+    emit_source: str = "lookup1",
+    extra_before_lookup: tuple[Any, ...] = (),
+    extra_nodes: tuple[Any, ...] = (),
+) -> OperationPlan:
+    lookup_field = lookup_field or _field("employee id", "A")
+    return_field = return_field or _field("salary", "B")
+    lookup = LookupNode(
+        id="lookup1",
+        mode=mode,
+        lookup_value=value,  # type: ignore[arg-type]
+        lookup_field=lookup_field,
+        return_field=return_field,
+    )
+    nodes: tuple[Any, ...] = (
+        ScanNode(id="scan1", sheet="Employees"),
+        *extra_before_lookup,
+        lookup,
+        EmitNode(id="emit1", kind=EmitKind.VALUE, source_node=emit_source),
+        *extra_nodes,
+    )
+    return _plan(*nodes)
+
+
+def test_validation_rejects_lookup_at_phase_one(config: AppConfig) -> None:
+    error = _failure(_lookup_plan(), config, _lookup_schema())
+
+    assert error.details["reason"] == PlanRejectionReason.PHASE_GATED.value
+    assert error.details["required_phase"] == 2
+    assert error.details["current_phase"] == 1
+
+
+@pytest.mark.parametrize(
+    ("mode", "value", "reason"),
+    [
+        (LookupMode.VLOOKUP, None, PlanRejectionReason.MISSING_PARAMETER),
+        (LookupMode.XLOOKUP, "not-a-number", PlanRejectionReason.INVALID_VALUE),
+        (LookupMode.INDEX_MATCH, 1.5e308 * 1.5e308, PlanRejectionReason.INVALID_VALUE),
+    ],
+)
+def test_validation_rejects_unsafe_lookup_values(
+    config: AppConfig,
+    mode: LookupMode,
+    value: object,
+    reason: PlanRejectionReason,
+) -> None:
+    phase_two = config_with_phase(config, 2)
+
+    error = _failure(_lookup_plan(mode=mode, value=value), phase_two, _lookup_schema())
+
+    assert error.details["reason"] == reason.value
+
+
+def test_validation_rejects_approximate_lookup(config: AppConfig) -> None:
+    phase_two = config_with_phase(config, 2)
+    plan = _plan(
+        ScanNode(id="scan1", sheet="Employees"),
+        LookupNode(
+            id="lookup1",
+            mode=LookupMode.XLOOKUP,
+            lookup_value=101,
+            lookup_field=_field("employee id", "A"),
+            return_field=_field("salary", "B"),
+            approximate=True,
+        ),
+        EmitNode(id="emit1", kind=EmitKind.VALUE, source_node="lookup1"),
+    )
+
+    error = _failure(plan, phase_two, _lookup_schema())
+
+    assert error.details["reason"] == PlanRejectionReason.INVALID_VALUE.value
+    assert error.details["parameter"] == "approximate"
+
+
+def test_validation_rejects_vlookup_return_column_left_of_key(
+    config: AppConfig,
+) -> None:
+    phase_two = config_with_phase(config, 2)
+    plan = _lookup_plan(
+        mode=LookupMode.VLOOKUP,
+        lookup_field=_field("salary", "B"),
+        return_field=_field("employee id", "A"),
+    )
+
+    error = _failure(plan, phase_two, _lookup_schema())
+
+    assert error.details["reason"] == PlanRejectionReason.INVALID_VALUE.value
+    assert "left of" in error.message
+
+
+def test_validation_allows_left_return_column_for_xlookup(config: AppConfig) -> None:
+    phase_two = config_with_phase(config, 2)
+    plan = _lookup_plan(
+        mode=LookupMode.XLOOKUP,
+        lookup_field=_field("salary", "B"),
+        return_field=_field("employee id", "A"),
+    )
+
+    validated = validate_plan(plan, phase_two, _lookup_schema())
+
+    assert validated.plan is plan
+
+
+def test_validation_rejects_lookup_fields_outside_scan_sheet(
+    config: AppConfig,
+) -> None:
+    phase_two = config_with_phase(config, 2)
+    other = make_schema(
+        (make_column("A", "manager", ColumnType.TEXT, index=0, sheet="Other"),),
+        sheet_name="Other",
+    )
+    base = make_schema(
+        (
+            make_column("A", "employee id", ColumnType.NUMERIC, index=0),
+            make_column("B", "salary", ColumnType.NUMERIC, index=1),
+        )
+    )
+    schema = base.model_copy(update={"sheets": base.sheets + other.sheets})
+    plan = _lookup_plan(
+        return_field=FieldRef(key="Other!A", sheet="Other", header="manager"),
+    )
+
+    error = _failure(plan, phase_two, schema)
+
+    assert error.details["reason"] == PlanRejectionReason.INVALID_PLAN.value
+    assert "scan sheet" in error.message
+
+
+@pytest.mark.parametrize(
+    "extra_before_lookup",
+    [
+        (
+            FilterNode(
+                id="filter1",
+                conditions=(
+                    Condition(
+                        field=_field("region", "C"),
+                        operator=ComparisonOperator.EQ,
+                        value="West",
+                    ),
+                ),
+            ),
+        ),
+        (SortNode(id="sort1", keys=(SortKey(field=_field("employee id", "A")),)),),
+        (
+            AggregateNode(
+                id="aggregate1",
+                function=AggregateFunction.SUM,
+                field=_field("employee id", "A"),
+            ),
+        ),
+    ],
+    ids=["filter", "sort", "aggregate"],
+)
+def test_validation_rejects_non_scalar_nodes_with_lookup(
+    config: AppConfig,
+    extra_before_lookup: tuple[Any, ...],
+) -> None:
+    phase_two = config_with_phase(config, 2)
+    plan = _lookup_plan(
+        emit_source="lookup1",
+        extra_before_lookup=extra_before_lookup,
+    )
+
+    error = _failure(plan, phase_two, _lookup_schema())
+
+    assert error.details["reason"] == PlanRejectionReason.INVALID_PLAN.value
+    assert "cannot include" in error.message
+
+
+def test_validation_rejects_write_node_with_lookup(config: AppConfig) -> None:
+    phase_two = config_with_phase(config, 2)
+    plan = _lookup_plan(
+        extra_nodes=(
+            WriteNode(
+                id="write1",
+                target_sheet="Employees",
+                target_cell="D2",
+                content=WriteContent.FORMULA,
+                source_node="emit1",
+            ),
+        ),
+    )
+
+    error = _failure(plan, phase_two, _lookup_schema())
+
+    assert error.details["reason"] == PlanRejectionReason.INVALID_PLAN.value
+    assert "cannot include" in error.message
+
+
+def test_validation_rejects_multiple_lookup_nodes(config: AppConfig) -> None:
+    phase_two = config_with_phase(config, 2)
+    plan = _plan(
+        ScanNode(id="scan1", sheet="Employees"),
+        LookupNode(
+            id="lookup1",
+            mode=LookupMode.VLOOKUP,
+            lookup_value=101,
+            lookup_field=_field("employee id", "A"),
+            return_field=_field("salary", "B"),
+        ),
+        LookupNode(
+            id="lookup2",
+            mode=LookupMode.XLOOKUP,
+            lookup_value=101,
+            lookup_field=_field("employee id", "A"),
+            return_field=_field("salary", "B"),
+        ),
+        EmitNode(id="emit1", kind=EmitKind.VALUE, source_node="lookup2"),
+    )
+
+    error = _failure(plan, phase_two, _lookup_schema())
+
+    assert error.details["reason"] == PlanRejectionReason.INVALID_PLAN.value
+    assert error.details["lookup_node_count"] == 2
+
+
+def test_validation_rejects_value_emit_not_sourced_from_lookup(
+    config: AppConfig,
+) -> None:
+    phase_two = config_with_phase(config, 2)
+
+    error = _failure(_lookup_plan(emit_source="scan1"), phase_two, _lookup_schema())
+
+    assert error.details["reason"] == PlanRejectionReason.INVALID_PLAN.value
+    assert error.details["source"] == "scan1"
+
+
+def test_validation_keeps_join_blocked_at_phase_two(config: AppConfig) -> None:
+    phase_two = config_with_phase(config, 2)
+    plan = _plan(
+        ScanNode(id="scan1", sheet="Employees"),
+        JoinNode(
+            id="join1",
+            left_sheet="Employees",
+            right_sheet="Employees",
+            left_key=_field("employee id", "A"),
+            right_key=_field("salary", "B"),
+            how=JoinHow.INNER,
+        ),
+        EmitNode(id="emit1", kind=EmitKind.TABLE, source_node="join1"),
+    )
+
+    error = _failure(plan, phase_two, _lookup_schema())
+
+    assert error.details["reason"] == PlanRejectionReason.PHASE_GATED.value
+    assert error.details["operation"] == "join"

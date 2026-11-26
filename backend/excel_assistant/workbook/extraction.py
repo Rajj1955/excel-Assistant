@@ -65,6 +65,10 @@ _EXCEL_ERROR_VALUES: Final[frozenset[str]] = frozenset(
 @dataclass
 class _ColumnObservation:
     types: set[ColumnType] = field(default_factory=set)
+    # Excel error strings remain observable in ``types`` and ``samples`` but
+    # are not type evidence. Other UNKNOWN values remain evidence so they still
+    # block concrete inference.
+    evidence_types: set[ColumnType] = field(default_factory=set)
     samples: list[ScalarSample] = field(default_factory=list)
     value_count: int = 0
     uncached_formula_count: int = 0
@@ -172,7 +176,12 @@ def _scan_data(
                         uncached_formula_columns.add(column)
                     else:
                         observation.value_count += 1
-                        observation.types.add(_classify_value(cached))
+                        classified = _classify_value(cached)
+                        observation.types.add(classified)
+                        if classified is not ColumnType.UNKNOWN or not _is_excel_error(
+                            cached
+                        ):
+                            observation.evidence_types.add(classified)
                         if _is_excel_error(cached):
                             observation.error_value_count += 1
                         if len(observation.samples) < sample_limit:
@@ -185,7 +194,12 @@ def _scan_data(
                         observation = _ColumnObservation()
                         observations[column] = observation
                     observation.value_count += 1
-                    observation.types.add(_classify_value(cell.value))
+                    classified = _classify_value(cell.value)
+                    observation.types.add(classified)
+                    if classified is not ColumnType.UNKNOWN or not _is_excel_error(
+                        cell.value
+                    ):
+                        observation.evidence_types.add(classified)
                     if _is_excel_error(cell.value):
                         observation.error_value_count += 1
                     if len(observation.samples) < sample_limit:
@@ -250,8 +264,17 @@ def _preview_numbers(values: list[int], *, as_letters: bool = False) -> str:
 def _infer_column_type(observation: _ColumnObservation | None) -> ColumnType:
     if observation is None or observation.value_count == 0:
         return ColumnType.EMPTY
-    if len(observation.types) == 1:
-        return next(iter(observation.types))
+    # An uncached formula has no known type; keep the prior conservative result
+    # even when other cells in the column do provide evidence.
+    if observation.uncached_formula_count:
+        return ColumnType.UNKNOWN
+    # Excel error values remain UNKNOWN observations but are not evidence. Other
+    # unclassifiable values remain evidence and still block concrete inference.
+    # A single concrete type from reliable values is enough to describe the
+    # column; the error cells are still reported and evaluated as errors. With
+    # zero or multiple evidence types, do not guess.
+    if len(observation.evidence_types) == 1:
+        return next(iter(observation.evidence_types))
     return ColumnType.UNKNOWN
 
 
@@ -585,7 +608,8 @@ def extract_sheet_schema(
                 message=(
                     f"{error_cells} cell(s) contain Excel error values in columns "
                     f"{_preview_numbers(error_columns, as_letters=True)}; they are "
-                    "treated as unknown data, never as text or zero."
+                    "excluded from type inference and preserved as errors, never "
+                    "as text or zero."
                 ),
                 severity=Severity.WARNING,
                 sheet=name,

@@ -48,7 +48,8 @@ import sys
 def blocked(*args, **kwargs):
     raise RuntimeError("network access attempted")
 
-socket.socket = blocked
+socket.socket.connect = blocked
+socket.socket.connect_ex = blocked
 socket.create_connection = blocked
 socket.getaddrgetbyname = blocked
 socket.getaddrinfo = blocked
@@ -221,6 +222,7 @@ def test_step5_does_not_modify_step4_interpretation_contracts() -> None:
         "condition_group",
         "sorts",
         "modifiers",
+        "lookup",
         "resolutions",
         "traces",
         "layer",

@@ -53,6 +53,19 @@ _EXECUTION_BLOCKER_PREFIXES: tuple[str, ...] = (
     "multiple-aggregate-functions:",
 )
 
+# Checkpoint 1 lookup evidence is unresolved until every executable parameter is
+# present. A semantic prediction supplies intent only; it can never manufacture
+# a lookup spec, so it cannot satisfy this branch on its own.
+_LOOKUP_PARAMETER_WARNING_PREFIXES: tuple[str, ...] = (
+    "ambiguous-lookup-evidence:",
+    "missing-lookup-method:",
+    "missing-lookup-value:",
+    "missing-lookup-key:",
+    "missing-lookup-return-field:",
+    "unsupported-lookup-value:",
+    "unsupported-lookup-approximate:",
+)
+
 
 class SemanticPredictor(Protocol):
     """Minimal interface the orchestrator needs from a semantic fallback."""
@@ -109,6 +122,26 @@ def _params_sufficient(result: NLUResult, intent: Intent | None = None) -> bool:
         return bool(result.sorts)
     if target is Intent.FORMULA_WRITE:
         return bool(result.entities)
+    if target is Intent.LOOKUP:
+        # A proposed semantic lookup still has no rules-authored spec, so it
+        # remains insufficient. The planner independently rejects decisions
+        # whose source is semantic; this gate keeps the orchestrator consistent.
+        lookup = result.lookup
+        if lookup is None:
+            return False
+        if lookup.mode is None or lookup.approximate:
+            return False
+        if (
+            lookup.lookup_value is None
+            or lookup.lookup_field is None
+            or lookup.return_field is None
+        ):
+            return False
+        warnings = result.warnings + lookup.warnings
+        return not any(
+            warning.startswith(_LOOKUP_PARAMETER_WARNING_PREFIXES)
+            for warning in warnings
+        )
     return False
 
 

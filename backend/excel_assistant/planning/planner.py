@@ -28,6 +28,11 @@ from excel_assistant.planning.errors import (
 )
 from excel_assistant.planning.resolution import FieldResolver, _entity_text
 from excel_assistant.planning.translation import translate_condition, translate_group
+from excel_assistant.planning.types import (
+    comparable_column_type,
+    is_finite_number,
+    parse_iso_date_literal,
+)
 from excel_assistant.planning.validation import validate_plan
 from excel_assistant.planning.value_binding import bind_value_evidence
 from excel_assistant.schemas.confidence import ConfidenceDecision, ConfidenceSource
@@ -37,6 +42,7 @@ from excel_assistant.schemas.nlu import (
     DetectedEntity,
     EntityKind,
     Intent,
+    LookupSpec,
     NLUResult,
     ResolutionTrace,
     SortDirection,
@@ -50,6 +56,8 @@ from excel_assistant.schemas.plan import (
     FilterGroup,
     FilterNode,
     LogicalCombine,
+    LookupMode,
+    LookupNode,
     OperationPlan,
     ScanNode,
     plan_id_from_ast,
@@ -63,8 +71,17 @@ from excel_assistant.schemas.planning import (
     PlanStatus,
     PlanningOutcome,
 )
-from excel_assistant.schemas.workbook import WorkbookSchema
+from excel_assistant.schemas.workbook import ColumnType, WorkbookSchema
 
+_LOOKUP_WARNING_PREFIXES: Final[tuple[str, ...]] = (
+    "ambiguous-lookup-evidence:",
+    "missing-lookup-method:",
+    "missing-lookup-value:",
+    "missing-lookup-key:",
+    "missing-lookup-return-field:",
+    "unsupported-lookup-value:",
+    "unsupported-lookup-approximate:",
+)
 _BLOCKING_PREFIXES: Final[tuple[str, ...]] = (
     "unresolved-filter-field:",
     "missing-value-filter:",
@@ -76,6 +93,9 @@ _BLOCKING_PREFIXES: Final[tuple[str, ...]] = (
     "ambiguous-exclusion-field:",
     "aggregate-comparison:",
     "negation-without-predicate:",
+    # Checkpoint 1 lookup evidence is advisory to Phase 1, but the Phase 2
+    # planner maps each of these warnings to a specific typed rejection.
+    *_LOOKUP_WARNING_PREFIXES,
 )
 _SUPPORTED_INTENTS: Final[frozenset[Intent]] = frozenset(
     {
@@ -84,6 +104,7 @@ _SUPPORTED_INTENTS: Final[frozenset[Intent]] = frozenset(
         Intent.SORT_ROWS,
         Intent.FORMULA_WRITE,
         Intent.SCHEMA_QUERY,
+        Intent.LOOKUP,
     }
 )
 _CELL_RE: Final[re.Pattern[str]] = re.compile(
@@ -96,6 +117,18 @@ def _first_blocker(warnings: tuple[str, ...]) -> str | None:
         if warning.startswith(_BLOCKING_PREFIXES):
             return warning
     return None
+
+
+def _lookup_rejection_reason(warning: str) -> PlanRejectionReason:
+    """Map a Checkpoint 1 lookup warning to its plan-layer rejection reason."""
+
+    if warning.startswith("ambiguous-lookup-evidence:"):
+        return PlanRejectionReason.AMBIGUOUS_FIELD
+    if warning.startswith("unsupported-lookup-value:") or warning.startswith(
+        "unsupported-lookup-approximate:"
+    ):
+        return PlanRejectionReason.INVALID_VALUE
+    return PlanRejectionReason.MISSING_PARAMETER
 
 
 def _warning_key(entity: DetectedEntity) -> tuple[object, ...]:
@@ -164,7 +197,20 @@ class OperationPlanner:
                 source=decision.source.value,
             )
 
-        blocker = _first_blocker(warnings)
+        # Lookup warnings are handled inside the Phase 2 lookup builder so each
+        # one produces a specific typed rejection. At Phase 1, intent phase
+        # gating still runs first, so this narrow exception cannot authorise
+        # execution.
+        planning_warnings = (
+            tuple(
+                warning
+                for warning in warnings
+                if not warning.startswith(_LOOKUP_WARNING_PREFIXES)
+            )
+            if result.intent is Intent.LOOKUP
+            else warnings
+        )
+        blocker = _first_blocker(planning_warnings)
         if blocker is not None or decision.conflicts:
             detail = blocker or "; ".join(decision.conflicts)
             return self._reject(
@@ -272,6 +318,9 @@ class OperationPlanner:
                 f"intent {intent.value!r} has no Phase 1 planner",
                 intent=intent.value,
             )
+
+        if intent is Intent.LOOKUP:
+            return self._build_lookup_plan(decision, schema)
 
         sheet_hint = self._sheet_hint(result, schema)
         resolver = FieldResolver(
@@ -411,6 +460,229 @@ class OperationPlanner:
             raise with_traces(exc, all_traces) from exc
         except ValidationError as exc:
             raise with_traces(validation_error(exc), all_traces) from exc
+
+    def _build_lookup_plan(
+        self,
+        decision: ConfidenceDecision,
+        schema: WorkbookSchema,
+    ) -> tuple[OperationPlan, tuple[ResolutionTrace, ...]]:
+        """Build the exact scalar lookup AST from Checkpoint 1 evidence."""
+
+        result = decision.result
+        lookup = result.lookup
+        if lookup is None:
+            raise planning_error(
+                PlanRejectionReason.MISSING_PARAMETER,
+                "a lookup decision requires structured lookup evidence",
+                intent=result.intent.value,
+            )
+
+        blocker = _first_blocker(lookup.warnings)
+        if blocker is not None:
+            raise planning_error(
+                _lookup_rejection_reason(blocker),
+                f"lookup evidence blocks planning: {blocker}",
+                evidence=blocker,
+            )
+        if lookup.mode is None:
+            raise planning_error(
+                PlanRejectionReason.MISSING_PARAMETER,
+                "a lookup method is required (vlookup, xlookup or index match)",
+                parameter="lookup_method",
+            )
+        if lookup.approximate:
+            raise planning_error(
+                PlanRejectionReason.INVALID_VALUE,
+                "approximate lookup is not supported; only exact match is allowed",
+                parameter="approximate",
+                value=True,
+            )
+        if lookup.lookup_value is None:
+            raise planning_error(
+                PlanRejectionReason.MISSING_PARAMETER,
+                "a lookup requires a non-null literal lookup value",
+                parameter="lookup_value",
+            )
+        if lookup.lookup_field is None or lookup.return_field is None:
+            missing = "lookup_field" if lookup.lookup_field is None else "return_field"
+            raise planning_error(
+                PlanRejectionReason.MISSING_PARAMETER,
+                f"a lookup requires a resolved {missing} reference",
+                parameter=missing,
+            )
+        if result.conditions or result.condition_group is not None:
+            raise planning_error(
+                PlanRejectionReason.INVALID_PLAN,
+                "lookup plans cannot include filter conditions",
+                intent=result.intent.value,
+            )
+        if result.sorts:
+            raise planning_error(
+                PlanRejectionReason.INVALID_PLAN,
+                "lookup plans cannot include sort nodes",
+                intent=result.intent.value,
+                sort_count=len(result.sorts),
+            )
+        if result.aggregate_function is not None:
+            raise planning_error(
+                PlanRejectionReason.INVALID_PLAN,
+                "lookup plans cannot include aggregate nodes",
+                intent=result.intent.value,
+                aggregate=result.aggregate_function.value,
+            )
+
+        sheet = self._lookup_sheet(result, lookup, schema)
+        resolver = FieldResolver(
+            self.config,
+            schema,
+            preferred_sheet=sheet,
+            resolutions=result.resolutions,
+        )
+        try:
+            lookup_ref = resolver.resolve(lookup.lookup_field)
+            return_ref = resolver.resolve(lookup.return_field)
+            if lookup_ref.sheet != sheet or return_ref.sheet != sheet:
+                raise planning_error(
+                    PlanRejectionReason.INVALID_PLAN,
+                    "lookup and return fields must resolve to the scan worksheet",
+                    sheet=sheet,
+                    lookup_field=lookup_ref.key,
+                    return_field=return_ref.key,
+                )
+
+            lookup_column = schema.column_by_key(lookup_ref.key)
+            return_column = schema.column_by_key(return_ref.key)
+            if lookup_column is None or return_column is None:
+                raise planning_error(
+                    PlanRejectionReason.UNRESOLVED_FIELD,
+                    "a lookup field is not present in the workbook schema",
+                    lookup_field=lookup_ref.key,
+                    return_field=return_ref.key,
+                )
+            column_type = getattr(lookup_column, "data_type")
+            if not comparable_column_type(column_type):
+                raise planning_error(
+                    PlanRejectionReason.INVALID_FIELD_TYPE,
+                    f"lookup field {lookup_ref.key!r} has unusable type "
+                    f"{getattr(column_type, 'value', column_type)}",
+                    field=lookup_ref.key,
+                )
+            self._check_lookup_literal(
+                lookup.lookup_value,
+                column_type,
+                field_name=lookup_ref.key,
+            )
+            if (
+                lookup.mode.value == LookupMode.VLOOKUP.value
+                and getattr(return_column, "index") < getattr(lookup_column, "index")
+            ):
+                raise planning_error(
+                    PlanRejectionReason.INVALID_VALUE,
+                    "VLOOKUP requires the return column to be at or right of "
+                    "the lookup column",
+                    lookup_field=lookup_ref.key,
+                    return_field=return_ref.key,
+                    lookup_mode=lookup.mode.value,
+                )
+
+            nodes = (
+                ScanNode(id="scan1", sheet=sheet),
+                LookupNode(
+                    id="lookup1",
+                    mode=LookupMode(lookup.mode.value),
+                    lookup_value=lookup.lookup_value,
+                    lookup_field=lookup_ref,
+                    return_field=return_ref,
+                    approximate=lookup.approximate,
+                ),
+                EmitNode(id="emit1", kind=EmitKind.VALUE, source_node="lookup1"),
+            )
+            plan = OperationPlan(
+                plan_id=self._plan_id(nodes),
+                query=decision.raw_query,
+                nodes=nodes,  # type: ignore[arg-type]
+            )
+            return plan, resolver.traces
+        except PlanningError as exc:
+            raise with_traces(exc, resolver.traces) from exc
+        except ValidationError as exc:
+            raise with_traces(validation_error(exc), resolver.traces) from exc
+
+    def _lookup_sheet(
+        self,
+        result: NLUResult,
+        lookup: LookupSpec,
+        schema: WorkbookSchema,
+    ) -> str:
+        """Resolve the one worksheet that owns both lookup fields."""
+
+        entities: list[DetectedEntity | None] = [lookup.sheet]
+        entities.extend(
+            entity for entity in result.entities if entity.kind is EntityKind.SHEET
+        )
+        names: set[str] = set()
+        for entity in entities:
+            if entity is None:
+                continue
+            target = _entity_text(entity).casefold()
+            found = [
+                sheet.name for sheet in schema.sheets if sheet.name.casefold() == target
+            ]
+            if not found:
+                raise planning_error(
+                    PlanRejectionReason.UNRESOLVED_FIELD,
+                    f"lookup sheet {_entity_text(entity)!r} is not in this workbook",
+                    sheet=_entity_text(entity),
+                )
+            names.update(found)
+
+        ordered = sorted(names, key=str.casefold)
+        if len(ordered) > 1:
+            raise planning_error(
+                PlanRejectionReason.AMBIGUOUS_FIELD,
+                "more than one sheet was named for the lookup",
+                sheets=ordered,
+            )
+        if ordered:
+            return ordered[0]
+
+        available = [sheet.name for sheet in schema.sheets]
+        if len(available) == 1:
+            return available[0]
+        raise planning_error(
+            PlanRejectionReason.MISSING_PARAMETER,
+            "no worksheet was named and the workbook has more than one sheet",
+            sheets=available,
+        )
+
+    @staticmethod
+    def _check_lookup_literal(
+        value: object,
+        column_type: ColumnType,
+        *,
+        field_name: str,
+    ) -> None:
+        """Check exact-match literal type without coercing it."""
+
+        if column_type is ColumnType.NUMERIC:
+            valid = is_finite_number(value)
+        elif column_type is ColumnType.TEXT:
+            valid = isinstance(value, str)
+        elif column_type is ColumnType.DATE:
+            valid = isinstance(value, str) and parse_iso_date_literal(value) is not None
+        elif column_type is ColumnType.BOOLEAN:
+            valid = isinstance(value, bool)
+        else:  # pragma: no cover - guarded by comparable_column_type
+            valid = False
+        if not valid:
+            raise planning_error(
+                PlanRejectionReason.INVALID_VALUE,
+                f"lookup value {value!r} is not valid for a "
+                f"{getattr(column_type, 'value', column_type)} lookup field",
+                field=field_name,
+                column_type=getattr(column_type, "value", column_type),
+                value=repr(value),
+            )
 
     def _filter_expression(
         self,

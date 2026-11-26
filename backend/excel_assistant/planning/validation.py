@@ -34,6 +34,8 @@ from excel_assistant.schemas.plan import (
     FieldRef,
     FilterGroup,
     FilterNode,
+    LookupMode,
+    LookupNode,
     NodeKind,
     OperationPlan,
     ScanNode,
@@ -51,8 +53,11 @@ from excel_assistant.schemas.planning import (
 from excel_assistant.schemas.workbook import ColumnType, WorkbookSchema
 
 _SUPPORTED_SCHEMA_VERSIONS = frozenset({1})
+# Checkpoint 2 unlocks only exact scalar ``LookupNode``. Joins share the same
+# declared phase but still lack projection/cardinality semantics, so they stay
+# blocked here; chart and pivot are later phases and are phase-gated above.
 _UNSUPPORTED_NODE_KINDS = frozenset(
-    {NodeKind.LOOKUP, NodeKind.JOIN, NodeKind.CHART, NodeKind.PIVOT}
+    {NodeKind.JOIN, NodeKind.CHART, NodeKind.PIVOT}
 )
 _ORDERED_OPERATORS = frozenset(
     {
@@ -65,11 +70,14 @@ _ORDERED_OPERATORS = frozenset(
 
 # Source capabilities mirror the independent evaluator: scan, filter, aggregate
 # and sort nodes all retain a frame, while only an aggregate also retains a
-# scalar. A sort therefore cannot feed a VALUE or FORMULA emit.
+# scalar. A sort therefore cannot feed a VALUE or FORMULA emit. Checkpoint 2
+# adds lookup as a Phase 2-only scalar VALUE source; it never feeds a formula
+# because formula generation/evaluation remain Phase 1 capabilities.
 _TABLE_SOURCE_TYPES = (ScanNode, FilterNode, AggregateNode, SortNode)
 _SCALAR_SOURCE_TYPES = (AggregateNode,)
+_LOOKUP_VALUE_SOURCE_TYPES = (LookupNode,)
 _EMIT_SOURCE_TYPES = {
-    EmitKind.VALUE: _SCALAR_SOURCE_TYPES,
+    EmitKind.VALUE: _SCALAR_SOURCE_TYPES + _LOOKUP_VALUE_SOURCE_TYPES,
     EmitKind.TABLE: _TABLE_SOURCE_TYPES,
     EmitKind.FORMULA: _SCALAR_SOURCE_TYPES,
 }
@@ -268,6 +276,180 @@ def _check_field_usable(
             column_type=column_type.value,
         )
     return column
+
+
+def _check_lookup_literal(
+    value: object,
+    column_type: ColumnType,
+    *,
+    node_id: str,
+    field_name: str,
+) -> None:
+    """Check an exact-match literal against the resolved key type."""
+
+    if column_type is ColumnType.NUMERIC:
+        valid = is_finite_number(value)
+    elif column_type is ColumnType.TEXT:
+        valid = isinstance(value, str)
+    elif column_type is ColumnType.DATE:
+        valid = isinstance(value, str) and parse_iso_date_literal(value) is not None
+    elif column_type is ColumnType.BOOLEAN:
+        valid = isinstance(value, bool)
+    else:  # pragma: no cover - guarded by comparable_column_type
+        valid = False
+    if not valid:
+        raise planning_error(
+            PlanRejectionReason.INVALID_VALUE,
+            f"lookup value {value!r} is not valid for a "
+            f"{getattr(column_type, 'value', column_type)} lookup field",
+            node=node_id,
+            field=field_name,
+            column_type=getattr(column_type, "value", column_type),
+            value=repr(value),
+        )
+
+
+def _check_lookup_shape(nodes: Sequence[BaseModel]) -> None:
+    """Require the exact ``Scan -> Lookup -> Emit(VALUE)`` scalar shape."""
+
+    lookup_nodes = [node for node in nodes if isinstance(node, LookupNode)]
+    if not lookup_nodes:
+        return
+    if len(lookup_nodes) != 1:
+        raise _invalid(
+            f"a lookup plan has exactly one lookup node, got {len(lookup_nodes)}",
+            lookup_node_count=len(lookup_nodes),
+        )
+
+    forbidden = tuple(
+        node.id
+        for node in nodes
+        if isinstance(node, (FilterNode, SortNode, AggregateNode, WriteNode))
+    )
+    if forbidden:
+        raise _invalid(
+            f"lookup plans cannot include filter, sort, aggregate or write "
+            f"nodes: {', '.join(forbidden)}",
+            node=forbidden[0],
+            forbidden_nodes=forbidden,
+        )
+
+    emits = [node for node in nodes if isinstance(node, EmitNode)]
+    if len(emits) != 1 or emits[0].kind is not EmitKind.VALUE:
+        raise _invalid(
+            "a lookup plan has exactly one value emit node",
+            emit_count=len(emits),
+            emit_kinds=[node.kind.value for node in emits],
+        )
+
+    lookup = lookup_nodes[0]
+    emit = emits[0]
+    emit_index = next(index for index, node in enumerate(nodes) if node is emit)
+    previous_id = nodes[emit_index - 1].id if emit_index > 0 else None
+    source_id = emit.source_node or previous_id
+    if source_id != lookup.id:
+        raise _invalid(
+            f"lookup value emit {emit.id!r} must source lookup node "
+            f"{lookup.id!r}",
+            node=emit.id,
+            source=source_id,
+            lookup=lookup.id,
+        )
+    if nodes[-1] is not emit:
+        raise _invalid(
+            "a lookup plan ends with its single value emit node",
+            node=emit.id,
+        )
+
+
+def _check_lookup_node(
+    node: LookupNode,
+    schema: WorkbookSchema,
+    *,
+    scan_sheet: str,
+) -> None:
+    """Validate one exact scalar lookup node without repairing its payload."""
+
+    if node.mode not in set(LookupMode):
+        raise planning_error(
+            PlanRejectionReason.INVALID_VALUE,
+            f"lookup mode {node.mode!r} is not supported",
+            node=node.id,
+            lookup_mode=str(node.mode),
+        )
+    if node.approximate:
+        raise planning_error(
+            PlanRejectionReason.INVALID_VALUE,
+            f"lookup node {node.id!r} requires approximate matching",
+            node=node.id,
+            parameter="approximate",
+            value=True,
+        )
+    if node.lookup_value is None:
+        raise planning_error(
+            PlanRejectionReason.MISSING_PARAMETER,
+            f"lookup node {node.id!r} has no lookup value",
+            node=node.id,
+            parameter="lookup_value",
+        )
+
+    lookup_column, lookup_type = _column_for(
+        node.lookup_field, schema, node_id=node.id
+    )
+    return_column, return_type = _column_for(
+        node.return_field, schema, node_id=node.id
+    )
+    if not comparable_column_type(lookup_type):
+        raise planning_error(
+            PlanRejectionReason.INVALID_FIELD_TYPE,
+            f"lookup field {node.lookup_field.key!r} has unusable type "
+            f"{getattr(lookup_type, 'value', lookup_type)}",
+            node=node.id,
+            field=node.lookup_field.key,
+        )
+    if not comparable_column_type(return_type):
+        raise planning_error(
+            PlanRejectionReason.INVALID_FIELD_TYPE,
+            f"return field {node.return_field.key!r} has unusable type "
+            f"{getattr(return_type, 'value', return_type)}",
+            node=node.id,
+            field=node.return_field.key,
+        )
+    sheets = {
+        scan_sheet,
+        node.lookup_field.sheet,
+        node.return_field.sheet,
+        getattr(lookup_column, "sheet"),
+        getattr(return_column, "sheet"),
+    }
+    if len(sheets) != 1:
+        raise _invalid(
+            f"lookup node {node.id!r} must read both fields from scan sheet "
+            f"{scan_sheet!r}",
+            node=node.id,
+            sheets=sorted(sheets, key=str.casefold),
+            expected_sheet=scan_sheet,
+        )
+
+    _check_lookup_literal(
+        node.lookup_value,
+        lookup_type,
+        node_id=node.id,
+        field_name=node.lookup_field.key,
+    )
+    if (
+        node.mode is LookupMode.VLOOKUP
+        and getattr(return_column, "index") < getattr(lookup_column, "index")
+    ):
+        raise planning_error(
+            PlanRejectionReason.INVALID_VALUE,
+            f"lookup node {node.id!r} uses VLOOKUP with a return column to "
+            "the left of the lookup column",
+            node=node.id,
+            lookup_field=node.lookup_field.key,
+            return_field=node.return_field.key,
+            lookup_mode=node.mode.value,
+        )
 
 
 def _check_condition_payload(
@@ -484,6 +666,8 @@ def validate_plan(
             sheet=nodes[0].sheet,
         )
 
+    _check_lookup_shape(nodes)
+
     if isinstance(nodes[-1], EmitNode) and nodes[-1].kind is EmitKind.FORMULA:
         raise _invalid("a formula emit must be followed by a write node")
 
@@ -532,6 +716,8 @@ def validate_plan(
                     node_id=node.id,
                     earlier_nodes=earlier,
                 )
+        elif isinstance(node, LookupNode):
+            _check_lookup_node(node, schema, scan_sheet=nodes[0].sheet)
         elif isinstance(node, AggregateNode):
             if node.function.value not in {"sum", "average", "count", "min", "max"}:
                 raise planning_error(

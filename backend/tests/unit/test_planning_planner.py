@@ -13,13 +13,16 @@ from excel_assistant.schemas.nlu import (
     ComparisonOperator,
     EntityKind,
     Intent,
+    LookupMethod,
+    LookupSpec,
     ResolutionStage,
     ResolvedEntity,
     SortDirection,
     SortSpec,
 )
-from excel_assistant.schemas.plan import EmitKind, NodeKind, WriteContent
+from excel_assistant.schemas.plan import EmitKind, LookupMode, NodeKind, WriteContent
 from excel_assistant.schemas.planning import PlanRejectionReason, PlanStatus
+from excel_assistant.schemas.workbook import ColumnType
 from tests.planning_helpers import (
     config_with_phase,
     make_column,
@@ -55,6 +58,53 @@ def _assert_rejected(outcome, reason: PlanRejectionReason) -> None:
     assert outcome.rejection is reason
     assert outcome.reasons[0].startswith(f"{reason.value}: ")
     assert outcome.to_error_payload()["rejection"] == reason.value
+
+
+def _lookup_schema():
+    return make_schema(
+        (
+            make_column("A", "employee id", ColumnType.NUMERIC, index=0),
+            make_column("B", "salary", ColumnType.NUMERIC, index=1),
+            make_column("C", "region", ColumnType.TEXT, index=2),
+        )
+    )
+
+
+def _lookup_result(
+    query: str,
+    *,
+    mode: LookupMethod | None = LookupMethod.VLOOKUP,
+    value: object = 101,
+    key: str = "employee id",
+    return_field: str = "salary",
+    sheet: str | None = "Employees",
+    approximate: bool = False,
+    warnings: tuple[str, ...] = (),
+    conditions: tuple = (),
+    sorts: tuple = (),
+    aggregate_function: AggregateFunction | None = None,
+):
+    result = make_result(
+        Intent.LOOKUP,
+        raw_query=query,
+        conditions=conditions,
+        sorts=sorts,
+        aggregate_function=aggregate_function,
+    )
+    spec = LookupSpec(
+        mode=mode,
+        lookup_value=value,  # type: ignore[arg-type]
+        lookup_field=make_entity(key),
+        return_field=make_entity(return_field),
+        sheet=(
+            make_entity(sheet, kind=EntityKind.SHEET, value=sheet.casefold())
+            if sheet is not None
+            else None
+        ),
+        approximate=approximate,
+        warnings=warnings,
+    )
+    return result.model_copy(update={"lookup": spec})
 
 
 def test_non_proceed_decision_cannot_be_planned(config: AppConfig) -> None:
@@ -426,5 +476,227 @@ def test_repeated_planning_is_deterministic(config: AppConfig) -> None:
 
 def test_configured_phase_is_honoured_by_planner(config: AppConfig) -> None:
     two = config_with_phase(config, 2)
-    outcome = plan_operation(make_decision(make_result(Intent.LOOKUP)), make_schema(), two)
-    _assert_rejected(outcome, PlanRejectionReason.UNSUPPORTED_INTENT)
+    outcome = plan_operation(
+        make_decision(make_result(Intent.CREATE_CHART)), make_schema(), two
+    )
+    _assert_rejected(outcome, PlanRejectionReason.PHASE_GATED)
+    assert outcome.details["required_phase"] == 3
+    assert outcome.details["current_phase"] == 2
+
+
+@pytest.mark.parametrize(
+    ("method", "mode"),
+    [
+        (LookupMethod.VLOOKUP, LookupMode.VLOOKUP),
+        (LookupMethod.XLOOKUP, LookupMode.XLOOKUP),
+        (LookupMethod.INDEX_MATCH, LookupMode.INDEX_MATCH),
+    ],
+)
+def test_planner_builds_exact_scalar_lookup_for_all_methods(
+    config: AppConfig,
+    method: LookupMethod,
+    mode: LookupMode,
+) -> None:
+    phase_two = config_with_phase(config, 2)
+    result = _lookup_result("lookup salary for 101", mode=method)
+
+    outcome = plan_operation(make_decision(result), _lookup_schema(), phase_two)
+
+    assert outcome.status is PlanStatus.PLANNED
+    assert outcome.plan is not None
+    assert outcome.plan.node_kinds() == (NodeKind.SCAN, NodeKind.LOOKUP, NodeKind.EMIT)
+    node = outcome.plan.nodes[1]
+    assert node.mode is mode
+    assert node.lookup_value == 101
+    assert node.lookup_field.key == "Employees!A"
+    assert node.return_field.key == "Employees!B"
+    assert node.approximate is False
+    assert outcome.plan.nodes[2].kind is EmitKind.VALUE
+    assert outcome.plan.nodes[2].source_node == "lookup1"
+    assert "formula_text" not in serialize_plan(outcome.plan)
+
+
+def test_lookup_is_phase_gated_at_default_phase(config: AppConfig) -> None:
+    result = _lookup_result("vlookup salary for 101")
+
+    outcome = plan_operation(make_decision(result), _lookup_schema(), config)
+
+    _assert_rejected(outcome, PlanRejectionReason.PHASE_GATED)
+    assert outcome.details["required_phase"] == 2
+    assert outcome.details["current_phase"] == 1
+
+
+def test_lookup_without_structured_evidence_is_rejected(config: AppConfig) -> None:
+    phase_two = config_with_phase(config, 2)
+
+    outcome = plan_operation(
+        make_decision(make_result(Intent.LOOKUP, raw_query="look up salary")),
+        _lookup_schema(),
+        phase_two,
+    )
+
+    _assert_rejected(outcome, PlanRejectionReason.MISSING_PARAMETER)
+    assert "structured lookup evidence" in outcome.reasons[0]
+
+
+@pytest.mark.parametrize(
+    ("result", "reason"),
+    [
+        (
+            _lookup_result("lookup salary", mode=None),
+            PlanRejectionReason.MISSING_PARAMETER,
+        ),
+        (
+            _lookup_result("vlookup salary", value=None),
+            PlanRejectionReason.MISSING_PARAMETER,
+        ),
+        (
+            _lookup_result("vlookup salary", approximate=True),
+            PlanRejectionReason.INVALID_VALUE,
+        ),
+        (
+            _lookup_result(
+                "vlookup salary",
+                warnings=("ambiguous-lookup-evidence: multiple methods",),
+            ),
+            PlanRejectionReason.AMBIGUOUS_FIELD,
+        ),
+        (
+            _lookup_result(
+                "vlookup salary",
+                warnings=("unsupported-lookup-approximate: fuzzy",),
+            ),
+            PlanRejectionReason.INVALID_VALUE,
+        ),
+        (
+            _lookup_result(
+                "vlookup salary",
+                warnings=("unsupported-lookup-value: expression",),
+            ),
+            PlanRejectionReason.INVALID_VALUE,
+        ),
+    ],
+)
+def test_unsafe_lookup_evidence_is_rejected_without_guessing(
+    config: AppConfig,
+    result,
+    reason: PlanRejectionReason,
+) -> None:
+    phase_two = config_with_phase(config, 2)
+
+    outcome = plan_operation(make_decision(result), _lookup_schema(), phase_two)
+
+    _assert_rejected(outcome, reason)
+
+
+def test_lookup_field_ambiguity_is_rejected(config: AppConfig) -> None:
+    phase_two = config_with_phase(config, 2)
+    schema = make_schema(
+        (
+            make_column("A", "employee id", ColumnType.NUMERIC, index=0),
+            make_column("B", "employee id", ColumnType.NUMERIC, index=1),
+            make_column("C", "salary", ColumnType.NUMERIC, index=2),
+        )
+    )
+    result = _lookup_result("vlookup salary for 101")
+
+    outcome = plan_operation(make_decision(result), schema, phase_two)
+
+    _assert_rejected(outcome, PlanRejectionReason.AMBIGUOUS_FIELD)
+    assert outcome.details["candidate_count"] == 2
+
+
+def test_lookup_unresolved_field_is_rejected(config: AppConfig) -> None:
+    phase_two = config_with_phase(config, 2)
+    result = _lookup_result("vlookup salary for 101", key="ghost")
+
+    outcome = plan_operation(make_decision(result), _lookup_schema(), phase_two)
+
+    _assert_rejected(outcome, PlanRejectionReason.UNRESOLVED_FIELD)
+
+
+def test_lookup_value_must_match_key_field_type(config: AppConfig) -> None:
+    phase_two = config_with_phase(config, 2)
+    result = _lookup_result("vlookup salary for abc", value="abc")
+
+    outcome = plan_operation(make_decision(result), _lookup_schema(), phase_two)
+
+    _assert_rejected(outcome, PlanRejectionReason.INVALID_VALUE)
+    assert outcome.details["column_type"] == "numeric"
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected_text"),
+    [
+        (
+            {"conditions": (make_condition("region", ComparisonOperator.EQ, "West"),)},
+            "filter",
+        ),
+        (
+            {"sorts": (SortSpec(field=make_entity("region")),)},
+            "sort",
+        ),
+        ({"aggregate_function": AggregateFunction.SUM}, "aggregate"),
+    ],
+    ids=["filter", "sort", "aggregate"],
+)
+def test_lookup_rejects_non_scalar_evidence(
+    config: AppConfig,
+    kwargs,
+    expected_text: str,
+) -> None:
+    phase_two = config_with_phase(config, 2)
+    result = _lookup_result("vlookup salary for 101", **kwargs)
+
+    outcome = plan_operation(make_decision(result), _lookup_schema(), phase_two)
+
+    _assert_rejected(outcome, PlanRejectionReason.INVALID_PLAN)
+    assert expected_text in outcome.reasons[0]
+
+
+def test_vlookup_rejects_return_column_left_of_key(config: AppConfig) -> None:
+    phase_two = config_with_phase(config, 2)
+    result = _lookup_result(
+        "vlookup employee id for 101",
+        mode=LookupMethod.VLOOKUP,
+        key="salary",
+        return_field="employee id",
+    )
+
+    outcome = plan_operation(make_decision(result), _lookup_schema(), phase_two)
+
+    _assert_rejected(outcome, PlanRejectionReason.INVALID_VALUE)
+    assert "right of" in outcome.reasons[0]
+
+
+def test_xlookup_accepts_return_column_left_of_key(config: AppConfig) -> None:
+    phase_two = config_with_phase(config, 2)
+    result = _lookup_result(
+        "xlookup employee id for 101",
+        mode=LookupMethod.XLOOKUP,
+        key="salary",
+        return_field="employee id",
+    )
+
+    outcome = plan_operation(make_decision(result), _lookup_schema(), phase_two)
+
+    assert outcome.status is PlanStatus.PLANNED
+    assert outcome.plan is not None
+    assert outcome.plan.nodes[1].return_field.key == "Employees!A"
+
+
+def test_semantic_origin_cannot_authorise_lookup(
+    config: AppConfig,
+    make_prediction,
+) -> None:
+    phase_two = config_with_phase(config, 2)
+    result = _lookup_result("vlookup salary for 101")
+    decision = make_decision(
+        result,
+        source=ConfidenceSource.SEMANTIC,
+        model_prediction=make_prediction(Intent.LOOKUP, calibrated=0.99),
+    )
+
+    outcome = plan_operation(decision, _lookup_schema(), phase_two)
+
+    _assert_rejected(outcome, PlanRejectionReason.SEMANTIC_ORIGIN)

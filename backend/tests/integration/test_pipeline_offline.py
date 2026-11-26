@@ -40,7 +40,8 @@ def blocked(*args, **kwargs):
     raise RuntimeError("network access attempted")
 
 
-socket.socket = blocked
+socket.socket.connect = blocked
+socket.socket.connect_ex = blocked
 socket.create_connection = blocked
 socket.getaddrinfo = blocked
 socket.gethostbyname = blocked
