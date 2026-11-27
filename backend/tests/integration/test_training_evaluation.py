@@ -22,6 +22,7 @@ from excel_assistant.training.classifier import (
     TfidfIntentModel,
 )
 from excel_assistant.training.dataset import (
+    TRAINING_LABELS,
     IntentDataset,
     IntentExample,
     dataset_path,
@@ -37,7 +38,7 @@ from excel_assistant.training.evaluation import (
 
 pytestmark = pytest.mark.integration
 
-LABELS = tuple(sorted(intent.value for intent in Intent))
+LABELS = tuple(sorted(intent.value for intent in TRAINING_LABELS))
 
 
 @pytest.fixture(scope="module")

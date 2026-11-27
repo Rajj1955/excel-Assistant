@@ -222,9 +222,10 @@ result.warnings     # ()
 * Unsupported aggregates such as `median` return `Intent.UNKNOWN` plus an
   `unsupported-aggregate` warning; they are never mapped to an approved
   aggregate.
-* Lookup is a Phase 2 intent. Lookups support exact scalar `VLOOKUP`,
-  `XLOOKUP` and `INDEX-MATCH`, including cross-sheet lookup sources. Chart and
-  pivot intents are recognised now and rejected later by
+* Lookup and join are Phase 2 intents. Lookups support exact scalar `VLOOKUP`,
+  `XLOOKUP` and `INDEX-MATCH`, including cross-sheet lookup sources. Joins
+  support exact `INNER` and `LEFT` cross-sheet tables with explicit projections.
+  Chart and pivot intents are recognised now and rejected later by
   `UnsupportedOperationError`.
 
 `interpret_query` remains rules-only in every step. Step 5 wraps its output with
@@ -496,10 +497,10 @@ All values are configurable via environment variables:
 | **9** | Streamlit frontend |
 
 Phase 2 is being delivered in checkpoints. Checkpoint A implements exact scalar
-single-sheet and cross-sheet lookups. Cross-sheet lookups resolve a context
-worksheet and a lookup source worksheet independently, preserve exact scalar
-semantics and generate sheet-qualified formulas with unchanged single-sheet
-plan IDs.
+single-sheet and cross-sheet lookups. Checkpoint B adds exact cross-sheet joins:
+`INNER` and `LEFT` only, explicit projected aliases, unique right-side keys,
+preserved left-row order and evaluator-emitted tables. Joins remain phase-gated
+and produce no Excel formula; they reuse the table writer.
 
 ## Guarantees and limits
 

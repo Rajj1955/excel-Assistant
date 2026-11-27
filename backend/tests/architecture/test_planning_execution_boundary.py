@@ -15,6 +15,7 @@ from excel_assistant.schemas.plan import (
     EmitKind,
     EmitNode,
     FilterNode,
+    JoinNode,
     LookupNode,
     OperationPlan,
     ScanNode,
@@ -65,14 +66,15 @@ def test_planner_and_execution_node_vocabulary_boundaries() -> None:
             "WriteNode",
         }
     )
-    planner_nodes = phase_one | {"LookupNode"}
-    phase_two_nodes = phase_one | {"LookupNode"}
-    later_nodes = frozenset({"JoinNode", "ChartNode", "PivotNode"})
+    planner_nodes = phase_one | {"LookupNode", "JoinNode"}
+    phase_two_nodes = phase_one | {"LookupNode", "JoinNode"}
+    formula_nodes = phase_one | {"LookupNode"}
+    later_nodes = frozenset({"ChartNode", "PivotNode"})
 
     assert _imported_plan_nodes(PLANNING_ROOT / "planner.py") == planner_nodes
     assert _imported_plan_nodes(EXECUTION_ROOT / "evaluator.py") == phase_two_nodes
-    assert _imported_plan_nodes(FORMULA_ROOT / "generator.py") == phase_two_nodes
-    assert {node.__name__ for node in _ALLOWED_NODES} == phase_two_nodes
+    assert _imported_plan_nodes(FORMULA_ROOT / "generator.py") == formula_nodes
+    assert {node.__name__ for node in _ALLOWED_NODES} == formula_nodes
     assert not phase_two_nodes & later_nodes
 
 
@@ -185,9 +187,9 @@ def test_emit_source_capabilities_match_the_phase_shape_matrix() -> None:
         AggregateNode,
         LookupNode,
     )
-    assert (
-        validation._EMIT_SOURCE_TYPES[EmitKind.TABLE]
-        == validation._TABLE_SOURCE_TYPES
+    assert validation._EMIT_SOURCE_TYPES[EmitKind.TABLE] == (
+        *validation._TABLE_SOURCE_TYPES,
+        JoinNode,
     )
     assert (
         validation._EMIT_SOURCE_TYPES[EmitKind.FORMULA]
@@ -196,5 +198,6 @@ def test_emit_source_capabilities_match_the_phase_shape_matrix() -> None:
     assert not set(validation._LOOKUP_VALUE_SOURCE_TYPES) & set(
         validation._EMIT_SOURCE_TYPES[EmitKind.FORMULA]
     )
-    for allowed in validation._EMIT_SOURCE_TYPES[EmitKind.TABLE], validation._EMIT_SOURCE_TYPES[EmitKind.FORMULA]:
-        assert set(allowed).issubset(validation._TABLE_SOURCE_TYPES)
+    assert set(validation._EMIT_SOURCE_TYPES[EmitKind.FORMULA]).issubset(
+        set(validation._TABLE_SOURCE_TYPES)
+    )

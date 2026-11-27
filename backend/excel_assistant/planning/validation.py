@@ -34,6 +34,8 @@ from excel_assistant.schemas.plan import (
     FieldRef,
     FilterGroup,
     FilterNode,
+    JoinHow,
+    JoinNode,
     LookupMode,
     LookupNode,
     NodeKind,
@@ -53,12 +55,9 @@ from excel_assistant.schemas.planning import (
 from excel_assistant.schemas.workbook import ColumnType, WorkbookSchema
 
 _SUPPORTED_SCHEMA_VERSIONS = frozenset({1})
-# Checkpoint 2 unlocks only exact scalar ``LookupNode``. Joins share the same
-# declared phase but still lack projection/cardinality semantics, so they stay
-# blocked here; chart and pivot are later phases and are phase-gated above.
-_UNSUPPORTED_NODE_KINDS = frozenset(
-    {NodeKind.JOIN, NodeKind.CHART, NodeKind.PIVOT}
-)
+# Checkpoint 2 unlocks exact scalar lookups and Checkpoint B unlocks exact
+# table joins. Chart and pivot are later phases and are phase-gated above.
+_UNSUPPORTED_NODE_KINDS = frozenset({NodeKind.CHART, NodeKind.PIVOT})
 _ORDERED_OPERATORS = frozenset(
     {
         ComparisonOperator.GT,
@@ -76,9 +75,10 @@ _ORDERED_OPERATORS = frozenset(
 _TABLE_SOURCE_TYPES = (ScanNode, FilterNode, AggregateNode, SortNode)
 _SCALAR_SOURCE_TYPES = (AggregateNode,)
 _LOOKUP_VALUE_SOURCE_TYPES = (LookupNode,)
+_JOIN_TABLE_SOURCE_TYPES = (JoinNode,)
 _EMIT_SOURCE_TYPES = {
     EmitKind.VALUE: _SCALAR_SOURCE_TYPES + _LOOKUP_VALUE_SOURCE_TYPES,
-    EmitKind.TABLE: _TABLE_SOURCE_TYPES,
+    EmitKind.TABLE: _TABLE_SOURCE_TYPES + _JOIN_TABLE_SOURCE_TYPES,
     EmitKind.FORMULA: _SCALAR_SOURCE_TYPES,
 }
 
@@ -118,13 +118,16 @@ def _check_field_scope(nodes: Sequence[BaseModel], scan_sheet: str) -> None:
     """Reject fields outside each node's permitted worksheet scope.
 
     Ordinary nodes remain restricted to the single scanned worksheet. A
-    ``LookupNode`` may reference its bound lookup source sheet.
+    ``LookupNode`` may reference its bound lookup source sheet; a ``JoinNode``
+    may reference both of its explicitly bound worksheets.
     """
 
     for node in nodes:
         allowed = {scan_sheet}
         if isinstance(node, LookupNode):
             allowed.update({node.lookup_field.sheet, node.return_field.sheet})
+        elif isinstance(node, JoinNode):
+            allowed.update({node.left_sheet, node.right_sheet})
         for field in _field_refs(node):
             if field.sheet not in allowed:
                 raise _invalid(
@@ -459,6 +462,180 @@ def _check_lookup_node(
         )
 
 
+def _check_join_shape(nodes: Sequence[BaseModel]) -> None:
+    """Require the exact ``Scan -> Join -> Emit(TABLE)`` shape."""
+
+    join_nodes = [node for node in nodes if isinstance(node, JoinNode)]
+    if not join_nodes:
+        return
+    if len(join_nodes) != 1:
+        raise _invalid(
+            f"a join plan has exactly one join node, got {len(join_nodes)}",
+            join_node_count=len(join_nodes),
+        )
+    if any(isinstance(node, LookupNode) for node in nodes):
+        raise _invalid(
+            "join plans cannot include lookup nodes",
+            join=join_nodes[0].id,
+        )
+    forbidden = tuple(
+        node.id
+        for node in nodes
+        if isinstance(node, (FilterNode, SortNode, AggregateNode, WriteNode))
+    )
+    if forbidden:
+        raise _invalid(
+            f"join plans cannot include filter, sort, aggregate or write "
+            f"nodes: {', '.join(forbidden)}",
+            node=forbidden[0],
+            forbidden_nodes=forbidden,
+        )
+
+    emits = [node for node in nodes if isinstance(node, EmitNode)]
+    if len(emits) != 1 or emits[0].kind is not EmitKind.TABLE:
+        raise _invalid(
+            "a join plan has exactly one table emit node",
+            emit_count=len(emits),
+            emit_kinds=[node.kind.value for node in emits],
+        )
+
+    join = join_nodes[0]
+    emit = emits[0]
+    emit_index = next(index for index, node in enumerate(nodes) if node is emit)
+    source_id = emit.source_node or (
+        nodes[emit_index - 1].id if emit_index > 0 else None
+    )
+    if source_id != join.id or nodes.index(join) != emit_index - 1:
+        raise _invalid(
+            f"join table emit {emit.id!r} must source join node {join.id!r} "
+            "as the immediately preceding node",
+            node=emit.id,
+            source=source_id,
+            join=join.id,
+        )
+    if nodes[-1] is not emit:
+        raise _invalid(
+            "a join plan ends with its single table emit node",
+            node=emit.id,
+        )
+
+
+def _check_join_node(
+    node: JoinNode,
+    schema: WorkbookSchema,
+    *,
+    scan_sheet: str,
+) -> None:
+    """Validate one exact join node without repairing or coercing its payload."""
+
+    if node.how not in set(JoinHow):
+        raise planning_error(
+            PlanRejectionReason.INVALID_VALUE,
+            f"join mode {node.how!r} is not supported",
+            node=node.id,
+            join_how=str(node.how),
+        )
+    if node.left_sheet != scan_sheet:
+        raise _invalid(
+            f"join node {node.id!r} left sheet {node.left_sheet!r} must match "
+            f"the scan sheet {scan_sheet!r}",
+            node=node.id,
+            left_sheet=node.left_sheet,
+            scan_sheet=scan_sheet,
+        )
+    if schema.sheet(node.right_sheet) is None:
+        raise planning_error(
+            PlanRejectionReason.UNRESOLVED_FIELD,
+            f"join node {node.id!r} references unknown sheet "
+            f"{node.right_sheet!r}",
+            node=node.id,
+            sheet=node.right_sheet,
+        )
+    if node.left_sheet.casefold() == node.right_sheet.casefold():
+        raise _invalid(
+            f"join node {node.id!r} requires two distinct worksheets",
+            node=node.id,
+            left_sheet=node.left_sheet,
+            right_sheet=node.right_sheet,
+        )
+
+    if node.left_key.sheet != node.left_sheet:
+        raise _invalid(
+            f"join node {node.id!r} left key is outside the left worksheet",
+            node=node.id,
+            field=node.left_key.key,
+            sheet=node.left_key.sheet,
+        )
+    if node.right_key.sheet != node.right_sheet:
+        raise _invalid(
+            f"join node {node.id!r} right key is outside the right worksheet",
+            node=node.id,
+            field=node.right_key.key,
+            sheet=node.right_key.sheet,
+        )
+    key_types: list[object] = []
+    for field in (node.left_key, node.right_key):
+        _, column_type = _column_for(field, schema, node_id=node.id)
+        if not comparable_column_type(column_type):
+            raise planning_error(
+                PlanRejectionReason.INVALID_FIELD_TYPE,
+                f"join key {field.key!r} has unusable type "
+                f"{getattr(column_type, 'value', column_type)}",
+                node=node.id,
+                field=field.key,
+            )
+        key_types.append(column_type)
+    if key_types[0] != key_types[1]:
+        raise planning_error(
+            PlanRejectionReason.INVALID_FIELD_TYPE,
+            f"join node {node.id!r} keys have different workbook types; "
+            "exact matching never coerces between types",
+            node=node.id,
+            left_key=node.left_key.key,
+            right_key=node.right_key.key,
+            left_type=getattr(key_types[0], "value", key_types[0]),
+            right_type=getattr(key_types[1], "value", key_types[1]),
+        )
+
+    if not node.projections:
+        raise planning_error(
+            PlanRejectionReason.MISSING_PARAMETER,
+            f"join node {node.id!r} requires explicit projected fields",
+            node=node.id,
+            parameter="projections",
+        )
+    aliases = [item.alias.casefold() for item in node.projections]
+    if len(aliases) != len(set(aliases)):
+        raise planning_error(
+            PlanRejectionReason.AMBIGUOUS_FIELD,
+            f"join node {node.id!r} has duplicate projection aliases",
+            node=node.id,
+            aliases=aliases,
+        )
+    for projection in node.projections:
+        expected_sheet = (
+            node.left_sheet if projection.side == "left" else node.right_sheet
+        )
+        if projection.field.sheet != expected_sheet:
+            raise _invalid(
+                f"projection {projection.alias!r} declares sheet "
+                f"{projection.field.sheet!r} but its side is {projection.side!r}",
+                node=node.id,
+                alias=projection.alias,
+                expected_sheet=expected_sheet,
+                actual_sheet=projection.field.sheet,
+            )
+        _, column_type = _column_for(projection.field, schema, node_id=node.id)
+        if not comparable_column_type(column_type):
+            raise planning_error(
+                PlanRejectionReason.INVALID_FIELD_TYPE,
+                f"projection field {projection.field.key!r} has unusable type "
+                f"{getattr(column_type, 'value', column_type)}",
+                node=node.id,
+                field=projection.field.key,
+            )
+
+
 def _check_condition_payload(
     condition: Condition,
     column_type: ColumnType,
@@ -674,6 +851,7 @@ def validate_plan(
         )
 
     _check_lookup_shape(nodes)
+    _check_join_shape(nodes)
 
     if isinstance(nodes[-1], EmitNode) and nodes[-1].kind is EmitKind.FORMULA:
         raise _invalid("a formula emit must be followed by a write node")
@@ -725,6 +903,8 @@ def validate_plan(
                 )
         elif isinstance(node, LookupNode):
             _check_lookup_node(node, schema, scan_sheet=nodes[0].sheet)
+        elif isinstance(node, JoinNode):
+            _check_join_node(node, schema, scan_sheet=nodes[0].sheet)
         elif isinstance(node, AggregateNode):
             if node.function.value not in {"sum", "average", "count", "min", "max"}:
                 raise planning_error(

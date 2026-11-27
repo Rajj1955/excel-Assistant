@@ -1147,3 +1147,41 @@ table-returning lookup and split key/return sheets are still rejected. Ordinary
 cross-sheet filter/sort/aggregate fields remain rejected. All execution still
 requires a `ValidatedPlan`. Lookup joins are defined separately in D-061 and
 remain blocked at Phase 1.
+
+## D-061 - Exact joins are evaluator-only tables with a fixed contract
+
+**Status.** Accepted for Checkpoint B (Phase 2).
+
+**Context.** The roadmap lists joins beside lookups, but joins cannot be
+reduced to a scalar formula or a lookup substitution. They need a cardinality
+rule, explicit output fields and a response shape that does not pretend a
+single Excel cell can hold the result.
+
+**Decision.** `Intent.JOIN` is a deterministic, rules-only Phase 2 intent. It
+carries unresolved `JoinSpec` evidence; semantic predictions can neither author
+join parameters nor enable the phase. The planner emits exactly
+`Scan -> Join -> Emit(TABLE)`. `INNER` and `LEFT` are the only supported types.
+Right-side keys must be unique; left-side keys may repeat. All matching is
+exact and scalar-keyed, with no coercion, wildcard, approximate or error-key
+matching. Numeric key identity uses exact decimal values, so large integers are
+not collapsed by float conversion. Approximate/fuzzy join wording, repeated join
+or projection clauses and aliases containing projection cues are withheld as
+ambiguous or unsupported evidence. Every projection has an explicit alias,
+aliases are unique case-insensitively, and unqualified fields that resolve to
+both sides are rejected. The evaluator materialises a table; the formula
+generator returns no formula for join plans and the table writer materialises
+the result.
+
+**Reason.** A canonical shape and explicit aliases keep the AST auditable and
+prevent silent downgrades to lookups or guessed columns. Requiring unique right
+keys makes each left row produce at most one output row, preserving a stable
+left-ordered table without inventing a many-to-many contract. Evaluator-only
+execution preserves Excel formula fidelity guarantees because no unsupported
+spill or array formula is generated.
+
+**Consequence.** Joins stay phase-gated at Phase 1, require a rules-origin
+`PROCEED` decision and a validator-issued `ValidatedPlan`, and are excluded from
+the frozen semantic training corpus until separately retrained. Blanks, errors
+and unknown values never match; unmatched `LEFT` rows retain left projections
+and null right projections. Approximate joins, outer join variants other than
+`LEFT`, `SELECT *`, table-returning lookups, charts and pivots remain rejected.

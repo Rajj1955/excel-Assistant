@@ -1465,6 +1465,21 @@ def generate_formula(
 
     validated = require_validated_plan(plan)
     require_validation_issued_plan(validated)
+    # Join plans emit evaluated tables. They are deliberately outside the
+    # formula vocabulary: no single Excel formula is generated for them.
+    if any(
+        getattr(node, "node", None) == "join" for node in validated.plan.nodes
+    ):
+        emits = tuple(
+            node for node in validated.plan.nodes if isinstance(node, EmitNode)
+        )
+        if len(emits) != 1 or emits[0].kind is not EmitKind.TABLE:
+            raise _execution_error(
+                "Join plans must have exactly one table emit node",
+                reason="unsupported-node-sequence",
+                emit_count=len(emits),
+            )
+        return None
     shape = _analyze_plan(validated.plan.nodes)
     if shape is None:
         return None

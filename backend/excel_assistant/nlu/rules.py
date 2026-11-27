@@ -25,6 +25,7 @@ from excel_assistant.config import AppConfig, ConfidenceConfig, load_config
 from excel_assistant.errors import QueryTooComplexError
 from excel_assistant.nlu.conditions import ConditionParseResult, parse_conditions
 from excel_assistant.nlu.entities import EntityExtraction, extract_entities
+from excel_assistant.nlu.joins import parse_join_evidence
 from excel_assistant.nlu.lookups import parse_lookup_evidence
 from excel_assistant.nlu.negation import NegationAnalysis, detect_negation
 from excel_assistant.nlu.preprocessing import PreprocessedQuery, preprocess_query
@@ -268,6 +269,36 @@ INTENT_RULES: Final[tuple[IntentRule, ...]] = (
         0.95,
         reason="named Excel aggregate function",
     ),
+    # ------------------------------------------------------------------ join
+    _rule(
+        "join-inner",
+        Intent.JOIN,
+        r"\binner\s+join\b",
+        0.99,
+        reason="explicit inner join",
+    ),
+    _rule(
+        "join-left",
+        Intent.JOIN,
+        r"\bleft(?:\s+outer)?\s+join\b",
+        0.99,
+        reason="explicit left join",
+    ),
+    _rule(
+        "join-unsupported-type",
+        Intent.JOIN,
+        r"\b(?:right(?:\s+outer)?|full(?:\s+outer)?|cross|outer)\s+join\b",
+        0.99,
+        avoid=r"\b(?:left|right|full)\s+outer\s+join\b",
+        reason="unsupported join type is recognised and rejected",
+    ),
+    _rule(
+        "join-verb",
+        Intent.JOIN,
+        r"\bjoin\b",
+        0.95,
+        reason="join cue",
+    ),
     # ---------------------------------------------------------------- lookup
     _rule(
         "lookup-function",
@@ -339,7 +370,7 @@ _UNSUPPORTED_AGGREGATE: Final[re.Pattern[str]] = re.compile(
 )
 
 _FUTURE_INTENTS: Final[frozenset[Intent]] = frozenset(
-    {Intent.LOOKUP, Intent.CREATE_CHART, Intent.PIVOT_SUMMARY}
+    {Intent.LOOKUP, Intent.JOIN, Intent.CREATE_CHART, Intent.PIVOT_SUMMARY}
 )
 
 
@@ -471,9 +502,8 @@ def _incompatible(
         return False
     if winner is Intent.UNKNOWN or other is Intent.UNKNOWN:
         return False
-    if winner in (Intent.LOOKUP, Intent.CREATE_CHART, Intent.PIVOT_SUMMARY) and (
-        other in (Intent.LOOKUP, Intent.CREATE_CHART, Intent.PIVOT_SUMMARY)
-    ):
+    future = (Intent.LOOKUP, Intent.JOIN, Intent.CREATE_CHART, Intent.PIVOT_SUMMARY)
+    if winner in future and other in future:
         return True
     if winner is Intent.SCHEMA_QUERY and other in {
         Intent.AGGREGATE,
@@ -686,6 +716,11 @@ _LOOKUP_ACTION_PATTERN: Final[re.Pattern[str]] = re.compile(
     re.IGNORECASE,
 )
 
+_JOIN_ACTION_PATTERN: Final[re.Pattern[str]] = re.compile(
+    r"^(?:(?:inner|left(?:\s+outer)?|right(?:\s+outer)?|full(?:\s+outer)?|cross|outer)\s+)?join\b",
+    re.IGNORECASE,
+)
+
 
 def _lookup_negation_modifier(
     preprocessed: PreprocessedQuery,
@@ -705,6 +740,28 @@ def _lookup_negation_modifier(
     for marker in negation.markers:
         remainder = preprocessed.normalized[marker.end :].lstrip()
         if _LOOKUP_ACTION_PATTERN.match(remainder) is not None:
+            return ModifierSpec(
+                negated=True,
+                negation_scope=NegationScope.OPERATION,
+                superlative=modifiers.superlative,
+                comparison=modifiers.comparison,
+            )
+    return modifiers
+
+
+def _join_negation_modifier(
+    preprocessed: PreprocessedQuery,
+    negation: NegationAnalysis,
+    decision: IntentDecision,
+    modifiers: ModifierSpec,
+) -> ModifierSpec:
+    """Treat a negation cue directly before a join action as operation scope."""
+
+    if decision.intent is not Intent.JOIN or modifiers.negated:
+        return modifiers
+    for marker in negation.markers:
+        remainder = preprocessed.normalized[marker.end :].lstrip()
+        if _JOIN_ACTION_PATTERN.match(remainder) is not None:
             return ModifierSpec(
                 negated=True,
                 negation_scope=NegationScope.OPERATION,
@@ -761,11 +818,22 @@ class RuleEngine:
             if decision.intent is Intent.LOOKUP
             else None
         )
+        join = (
+            parse_join_evidence(preprocessed)
+            if decision.intent is Intent.JOIN
+            else None
+        )
         modifiers = _lookup_negation_modifier(
             preprocessed,
             negation,
             decision,
             entity_extraction.modifiers,
+        )
+        modifiers = _join_negation_modifier(
+            preprocessed,
+            negation,
+            decision,
+            modifiers,
         )
 
         warnings: list[str] = []
@@ -775,6 +843,8 @@ class RuleEngine:
         warnings.extend(entity_extraction.warnings)
         if lookup is not None:
             warnings.extend(lookup.warnings)
+        if join is not None:
+            warnings.extend(join.warnings)
         if modifiers.negated and not any(
             warning.startswith("operation-negated:") for warning in warnings
         ):
@@ -804,6 +874,7 @@ class RuleEngine:
             sorts=() if is_schema else entity_extraction.sorts,
             modifiers=modifiers,
             lookup=lookup.spec if lookup is not None else None,
+            join=join.spec if join is not None else None,
             layer=NLULayer.RULES,
             warnings=_dedupe(warnings),
         )

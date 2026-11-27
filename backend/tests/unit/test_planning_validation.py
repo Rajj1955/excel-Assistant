@@ -75,6 +75,66 @@ def _cross_sheet_lookup_schema() -> Any:
     return context.model_copy(update={"sheets": context.sheets + source.sheets})
 
 
+def _join_schema() -> Any:
+    left = make_schema(
+        (
+            make_column("A", "customer id", ColumnType.NUMERIC, index=0),
+            make_column("B", "order id", ColumnType.NUMERIC, index=1),
+        ),
+        sheet_name="Orders",
+    )
+    right = make_schema(
+        (
+            make_column("A", "customer id", ColumnType.NUMERIC, index=0),
+            make_column("B", "name", ColumnType.TEXT, index=1),
+        ),
+        sheet_name="Customers",
+    )
+    return left.model_copy(update={"sheets": left.sheets + right.sheets})
+
+
+def _join_field(header: str, letter: str, sheet: str) -> FieldRef:
+    return FieldRef(
+        key=f"{sheet}!{letter}", sheet=sheet, header=header
+    )
+
+
+def _join_plan(**changes: Any) -> OperationPlan:
+    fields = {
+        "left_key": _join_field("customer id", "A", "Orders"),
+        "right_key": _join_field("customer id", "A", "Customers"),
+        "projections": (
+            {
+                "field": _join_field("order id", "B", "Orders"),
+                "alias": "order_id",
+                "side": "left",
+            },
+            {
+                "field": _join_field("name", "B", "Customers"),
+                "alias": "customer_name",
+                "side": "right",
+            },
+        ),
+    }
+    fields.update(changes)
+    return _plan(
+        ScanNode(id="scan1", sheet="Orders"),
+        JoinNode(
+            id="join1",
+            left_sheet="Orders",
+            right_sheet="Customers",
+            left_key=fields["left_key"],
+            right_key=fields["right_key"],
+            how=fields.get("how", JoinHow.INNER),
+            projections=tuple(
+                item if isinstance(item, dict) else item.model_dump()
+                for item in fields["projections"]
+            ),
+        ),
+        EmitNode(id="emit1", kind=EmitKind.TABLE, source_node="join1"),
+    )
+
+
 def _plan(*nodes: Any, query: str = "test query") -> OperationPlan:
     return OperationPlan.from_nodes(nodes, query=query)
 
@@ -838,22 +898,11 @@ def test_validation_rejects_value_emit_not_sourced_from_lookup(
     assert error.details["source"] == "scan1"
 
 
-def test_validation_keeps_join_blocked_at_phase_two(config: AppConfig) -> None:
+def test_validation_unlocks_canonical_join_at_phase_two(config: AppConfig) -> None:
     phase_two = config_with_phase(config, 2)
-    plan = _plan(
-        ScanNode(id="scan1", sheet="Employees"),
-        JoinNode(
-            id="join1",
-            left_sheet="Employees",
-            right_sheet="Employees",
-            left_key=_field("employee id", "A"),
-            right_key=_field("salary", "B"),
-            how=JoinHow.INNER,
-        ),
-        EmitNode(id="emit1", kind=EmitKind.TABLE, source_node="join1"),
-    )
+    plan = _join_plan()
 
-    error = _failure(plan, phase_two, _lookup_schema())
+    validated = validate_plan(plan, phase_two, _join_schema())
 
-    assert error.details["reason"] == PlanRejectionReason.PHASE_GATED.value
-    assert error.details["operation"] == "join"
+    assert validated.plan.plan_id == plan.plan_id
+    assert plan.nodes[1].how is JoinHow.INNER

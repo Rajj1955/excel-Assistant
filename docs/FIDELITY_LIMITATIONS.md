@@ -180,3 +180,14 @@ responses rather than degraded behaviour:
 * Any LLM call, cloud service or network request.
 * Recalculation of the workbook by the backend.
 * Preserving digital signatures across a write.
+
+Exact cross-sheet joins are supported only as `INNER`/`LEFT` evaluator-produced
+tables. They generate no Excel formula and are written through the table writer,
+so join parity is defined against cached worksheet values rather than a generated
+formula: text keys are case-insensitive literal matches (`*`, `?` and `~` are not
+wildcards), numeric/date/boolean keys retain their type, and blank or error keys
+never match. Numeric key identity preserves exact integer values instead of
+coercing them through `float`, although workbook values already beyond Excel's
+numeric precision cannot be recovered from the cached view. No Excel COM formula
+comparison applies to joins because join plans intentionally emit tables instead
+of formulas.

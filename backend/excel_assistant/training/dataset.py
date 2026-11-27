@@ -13,6 +13,15 @@ from excel_assistant.config import AppConfig
 from excel_assistant.errors import TrainingDataError
 from excel_assistant.schemas.nlu import Intent
 
+# ``JOIN`` is a rules-only Phase 2 intent. The committed semantic training and
+# probe corpora (and their frozen model artifacts) predate it, so it is not a
+# required dataset label. The rules engine can recognise and execute joins
+# without retraining or mutating those artifacts.
+RULES_ONLY_INTENTS: frozenset[Intent] = frozenset({Intent.JOIN})
+TRAINING_LABELS: tuple[Intent, ...] = tuple(
+    intent for intent in Intent if intent not in RULES_ONLY_INTENTS
+)
+
 
 @dataclass(frozen=True)
 class IntentExample:
@@ -147,9 +156,19 @@ def load_intent_dataset(
                 details={
                     "line": line_number,
                     "intent": intent_value,
-                    "allowed": [value.value for value in Intent],
+                    "allowed": [value.value for value in TRAINING_LABELS],
                 },
             ) from exc
+        if intent not in TRAINING_LABELS:
+            raise TrainingDataError(
+                f"Rules-only intent {intent_value!r} cannot be used in a "
+                f"semantic dataset on line {line_number}",
+                details={
+                    "line": line_number,
+                    "intent": intent_value,
+                    "allowed": [value.value for value in TRAINING_LABELS],
+                },
+            )
 
         key = text.strip().casefold()
         if key in seen:
@@ -184,7 +203,7 @@ def _check_label_coverage(
     counts = Counter(example.intent for example in dataset)
     if require_all_labels:
         missing = [
-            intent.value for intent in Intent if intent not in counts
+            intent.value for intent in TRAINING_LABELS if intent not in counts
         ]
         if missing:
             raise TrainingDataError(

@@ -223,6 +223,7 @@ def test_step5_does_not_modify_step4_interpretation_contracts() -> None:
         "sorts",
         "modifiers",
         "lookup",
+        "join",
         "resolutions",
         "traces",
         "layer",

@@ -11,6 +11,7 @@ from excel_assistant.config import load_config
 from excel_assistant.errors import TrainingDataError
 from excel_assistant.schemas.nlu import Intent
 from excel_assistant.training.dataset import (
+    TRAINING_LABELS,
     IntentDataset,
     IntentExample,
     dataset_path,
@@ -21,7 +22,8 @@ from excel_assistant.training.dataset import (
 
 pytestmark = pytest.mark.unit
 
-EXPECTED_LABELS = tuple(sorted(intent.value for intent in Intent))
+# JOIN is rules-only and intentionally absent from the frozen semantic corpus.
+EXPECTED_LABELS = tuple(sorted(intent.value for intent in TRAINING_LABELS))
 
 
 def _write_rows(path: Path, rows: list[dict[str, str]]) -> Path:
@@ -106,6 +108,18 @@ def test_unknown_intent_is_rejected(tmp_path: Path) -> None:
     assert info.value.details["intent"] == "teleport_data"
 
 
+def test_rules_only_intent_is_rejected_from_a_semantic_dataset(tmp_path: Path) -> None:
+    path = _write_rows(
+        tmp_path / "rules-only.jsonl",
+        [{"text": "inner join Orders with Customers", "intent": "join"}],
+    )
+
+    with pytest.raises(TrainingDataError, match="Rules-only intent") as info:
+        load_intent_dataset(path)
+    assert info.value.details["intent"] == "join"
+    assert "join" not in info.value.details["allowed"]
+
+
 def test_malformed_json_reports_line_number(tmp_path: Path) -> None:
     path = tmp_path / "broken.jsonl"
     path.write_text('{"text": "sum salary", "intent": "aggregate"}\n{broken\n', encoding="utf-8")
@@ -166,8 +180,8 @@ def test_stratified_split_is_deterministic_and_covers_every_label() -> None:
     assert first_test == second_test
     assert len(first_train) == 360
     assert len(first_test) == 90
-    assert {example.intent for example in first_train} == set(Intent)
-    assert {example.intent for example in first_test} == set(Intent)
+    assert {example.intent for example in first_train} == set(TRAINING_LABELS)
+    assert {example.intent for example in first_test} == set(TRAINING_LABELS)
     assert {example.text for example in first_train}.isdisjoint(
         {example.text for example in first_test}
     )

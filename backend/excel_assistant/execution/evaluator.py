@@ -18,6 +18,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import date, datetime, time
+from decimal import Decimal
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
@@ -37,6 +38,7 @@ from excel_assistant.schemas.plan import (
     FieldRef,
     FilterGroup,
     FilterNode,
+    JoinNode,
     LookupNode,
     ScanNode,
     SortNode,
@@ -197,6 +199,12 @@ def evaluate_plan(
         if isinstance(node, LookupNode)
         and node.lookup_field.sheet.casefold() != scan_node.sheet.casefold()
     }
+    secondary_sheets.update(
+        node.right_sheet
+        for node in operation_plan.nodes
+        if isinstance(node, JoinNode)
+        and node.right_sheet.casefold() != scan_node.sheet.casefold()
+    )
     for sheet in sorted(secondary_sheets, key=str.casefold):
         secondary_frame, secondary_labels, secondary_columns, secondary_warnings = (
             _build_scan_frame(
@@ -235,6 +243,11 @@ def evaluate_plan(
                 state.frames[node.id] = _sort_frame(state, node, current)
             elif isinstance(node, LookupNode):
                 state.node_values[node.id] = _evaluate_lookup(state, node)
+            elif isinstance(node, JoinNode):
+                current = _source_frame(
+                    state, node.id, getattr(node, "source_node", None)
+                )
+                state.frames[node.id] = _evaluate_join(state, node, current)
             elif isinstance(node, EmitNode):
                 source_id = node.source_node or state.previous_id
                 if source_id is None:
@@ -622,6 +635,148 @@ def _evaluate_lookup(
             value=repr(literal),
         )
     return _to_independent(frame[return_label].iloc[matches[0]])
+
+
+# -- exact joins ------------------------------------------------------------
+
+
+def _join_error(reason: str, message: str, **details: object) -> ExecutionError:
+    error = ExecutionError(message, details={"reason": reason, **details})
+    error.code = reason
+    return error
+
+
+def _join_key(value: object) -> tuple[str, object] | None:
+    """Represent one scalar join key without coercion, wildcards or errors."""
+
+    if _is_excel_error(value) or value is None or value is pd.NA or value is pd.NaT:
+        return None
+    if isinstance(value, (bool, np.bool_)):
+        return "boolean", bool(value)
+    if isinstance(value, (float, np.floating)):
+        number = float(value)
+        # Decimal(str(...)) preserves the displayed decimal value while keeping
+        # 1 and 1.0 equal; converting large integers to float would collapse
+        # distinct Excel numbers above 2**53.
+        return (
+            ("number", Decimal(str(number)))
+            if math.isfinite(number)
+            else None
+        )
+    if isinstance(value, (int, np.integer)):
+        return ("number", Decimal(int(value)))
+    if isinstance(value, datetime):
+        return "date", value
+    if isinstance(value, date):
+        return "date", datetime.combine(value, time.min)
+    if isinstance(value, str):
+        # Excel exact text matching is case-insensitive; '*', '?' and '~' are
+        # literal characters here, never wildcards.
+        return "text", value.upper()
+    return None
+
+
+def _join_right_frame(
+    state: _State,
+    node: JoinNode,
+) -> tuple[pd.DataFrame, Mapping[str, str], Mapping[str, ColumnMeta]]:
+    if node.right_sheet.casefold() == state.scan_sheet.casefold():
+        return state.frame, state.labels, state.columns
+    secondary = state.sheet_frames.get(node.right_sheet)
+    if secondary is None:  # pragma: no cover - validated plans preload the sheet
+        raise _join_error(
+            "join-unloaded-sheet",
+            f"join node {node.id!r} references unloaded sheet "
+            f"{node.right_sheet!r}",
+            node=node.id,
+            sheet=node.right_sheet,
+        )
+    return secondary.frame, secondary.labels, secondary.columns
+
+
+def _evaluate_join(
+    state: _State,
+    node: JoinNode,
+    left_frame: pd.DataFrame,
+) -> pd.DataFrame:
+    """Evaluate an exact INNER/LEFT join while preserving left-row ordering."""
+
+    right_frame, right_labels, right_columns = _join_right_frame(state, node)
+    if node.how.value not in {"inner", "left"}:
+        raise _join_error(
+            "join-unsupported-type",
+            f"join node {node.id!r} uses unsupported type {node.how.value!r}",
+            node=node.id,
+            how=node.how.value,
+        )
+
+    _, left_key_label = _resolve_field_in(
+        node.left_key, node.id, state.labels, state.columns
+    )
+    _, right_key_label = _resolve_field_in(
+        node.right_key, node.id, right_labels, right_columns
+    )
+
+    right_index: dict[tuple[str, object], int] = {}
+    for row_index, cell in enumerate(right_frame[right_key_label]):
+        key = _join_key(cell)
+        if key is None:
+            continue
+        if key in right_index:
+            raise _join_error(
+                "join-duplicate-right-key",
+                f"join node {node.id!r} found duplicate right-side key {cell!r}",
+                node=node.id,
+                key=repr(cell),
+                first_row=right_index[key],
+                duplicate_row=row_index,
+            )
+        right_index[key] = row_index
+
+    aliases = [projection.alias for projection in node.projections]
+    if len(aliases) != len(set(alias.casefold() for alias in aliases)):
+        raise _join_error(
+            "join-duplicate-alias",
+            f"join node {node.id!r} has duplicate projection aliases",
+            node=node.id,
+            aliases=aliases,
+        )
+
+    rows: list[tuple[object, ...]] = []
+    for left_index, cell in enumerate(left_frame[left_key_label]):
+        key = _join_key(cell)
+        right_index_value = right_index.get(key) if key is not None else None
+        if right_index_value is None:
+            if node.how.value == "left":
+                # An unmatched left row keeps its own projected values; only
+                # right-side projections become null.
+                unmatched: list[object] = []
+                for projection in node.projections:
+                    if projection.side == "left":
+                        _, label = _resolve_field_in(
+                            projection.field, node.id, state.labels, state.columns
+                        )
+                        unmatched.append(left_frame[label].iloc[left_index])
+                    else:
+                        unmatched.append(None)
+                rows.append(tuple(unmatched))
+            continue
+
+        row: list[object] = []
+        for projection in node.projections:
+            if projection.side == "left":
+                _, label = _resolve_field_in(
+                    projection.field, node.id, state.labels, state.columns
+                )
+                row.append(left_frame[label].iloc[left_index])
+            else:
+                _, label = _resolve_field_in(
+                    projection.field, node.id, right_labels, right_columns
+                )
+                row.append(right_frame[label].iloc[right_index_value])
+        rows.append(tuple(row))
+
+    return pd.DataFrame.from_records(rows, columns=aliases)
 
 
 def _aggregate(state: _State, node: AggregateNode, frame: pd.DataFrame) -> IndependentValue:

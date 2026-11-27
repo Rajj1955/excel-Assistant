@@ -21,6 +21,7 @@ class Intent(StrEnum):
     FORMULA_WRITE = "formula_write"
     SCHEMA_QUERY = "schema_query"
     LOOKUP = "lookup"
+    JOIN = "join"
     CREATE_CHART = "create_chart"
     PIVOT_SUMMARY = "pivot_summary"
     UNKNOWN = "unknown"
@@ -34,6 +35,7 @@ INTENT_PHASES: dict[Intent, int] = {
     Intent.SCHEMA_QUERY: 1,
     Intent.UNKNOWN: 1,
     Intent.LOOKUP: 2,
+    Intent.JOIN: 2,
     Intent.CREATE_CHART: 3,
     Intent.PIVOT_SUMMARY: 4,
 }
@@ -367,6 +369,56 @@ class LookupSpec(BaseModel):
     warnings: tuple[str, ...] = ()
 
 
+class JoinKind(StrEnum):
+    """Exact join types whose evidence Phase 2 can consume."""
+
+    INNER = "inner"
+    LEFT = "left"
+
+
+class JoinProjectionSpec(BaseModel):
+    """One explicitly projected field and its output alias.
+
+    The field stays unresolved so the workbook resolver keeps sole authority
+    over physical columns and sheets. The optional ``side`` hint records an
+    explicit ``left.``/``right.`` qualifier without letting the NLU layer bind a
+    worksheet itself.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    field: DetectedEntity
+    alias: str = Field(min_length=1)
+    side: Literal["left", "right"] | None = None
+
+
+class JoinSpec(BaseModel):
+    """Structured exact-join evidence for the planner.
+
+    All sheet and field values remain unresolved :class:`DetectedEntity`
+    values. A missing or unsafe parameter is withheld and reported in
+    ``warnings``; it is never silently converted to a lookup or a different
+    join type.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    how: JoinKind | None = None
+    left_sheet: DetectedEntity | None = None
+    right_sheet: DetectedEntity | None = None
+    left_key: DetectedEntity | None = None
+    right_key: DetectedEntity | None = None
+    projections: tuple[JoinProjectionSpec, ...] = ()
+    warnings: tuple[str, ...] = ()
+
+    @model_validator(mode="after")
+    def _check_alias_uniqueness(self) -> "JoinSpec":
+        aliases = [item.alias.casefold() for item in self.projections]
+        if len(aliases) != len(set(aliases)):
+            raise ValueError("join projection aliases must be unique case-insensitively")
+        return self
+
+
 class CandidateMatch(BaseModel):
     """One candidate considered by the workbook-aware resolver."""
 
@@ -446,6 +498,7 @@ class NLUResult(BaseModel):
     sorts: tuple[SortSpec, ...] = ()
     modifiers: ModifierSpec = Field(default_factory=ModifierSpec)
     lookup: LookupSpec | None = None
+    join: JoinSpec | None = None
     resolutions: tuple[ResolvedEntity, ...] = ()
     traces: tuple[ResolutionTrace, ...] = ()
     layer: NLULayer = NLULayer.RULES

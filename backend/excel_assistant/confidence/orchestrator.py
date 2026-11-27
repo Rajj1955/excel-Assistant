@@ -66,6 +66,20 @@ _LOOKUP_PARAMETER_WARNING_PREFIXES: tuple[str, ...] = (
     "unsupported-lookup-approximate:",
 )
 
+# Join evidence is unresolved until both sheets, both keys, an approved join
+# type and at least one explicit projection are present. Semantic predictions
+# supply intent only; they can never author a join spec.
+_JOIN_PARAMETER_WARNING_PREFIXES: tuple[str, ...] = (
+    "ambiguous-join-evidence:",
+    "missing-join-type:",
+    "missing-join-left-sheet:",
+    "missing-join-right-sheet:",
+    "missing-join-left-key:",
+    "missing-join-right-key:",
+    "missing-join-projection:",
+    "unsupported-join-evidence:",
+)
+
 
 class SemanticPredictor(Protocol):
     """Minimal interface the orchestrator needs from a semantic fallback."""
@@ -140,6 +154,24 @@ def _params_sufficient(result: NLUResult, intent: Intent | None = None) -> bool:
         warnings = result.warnings + lookup.warnings
         return not any(
             warning.startswith(_LOOKUP_PARAMETER_WARNING_PREFIXES)
+            for warning in warnings
+        )
+    if target is Intent.JOIN:
+        join = result.join
+        if join is None:
+            return False
+        if (
+            join.how is None
+            or join.left_sheet is None
+            or join.right_sheet is None
+            or join.left_key is None
+            or join.right_key is None
+            or not join.projections
+        ):
+            return False
+        warnings = result.warnings + join.warnings
+        return not any(
+            warning.startswith(_JOIN_PARAMETER_WARNING_PREFIXES)
             for warning in warnings
         )
     return False

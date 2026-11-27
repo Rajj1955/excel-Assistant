@@ -292,6 +292,19 @@ ConfidenceDecision (rules PROCEED only) + WorkbookSchema + AppConfig
 * Exact Phase 2 lookups resolve the scan/context sheet and the lookup source
   sheet independently. Both lookup and return fields must resolve to the same
   lookup source worksheet; split key/return sheets remain rejected.
+* Exact Phase 2 joins use the canonical `Scan -> Join -> Emit(TABLE)` shape. The
+  leading scan sheet is the left side; `JoinNode.right_sheet` binds the second
+  worksheet. Planning requires explicit projections with unique aliases and
+  comparable key column types. Validation admits only `INNER`/`LEFT`, rejects
+  duplicate aliases, cross-side field/side mismatches, lookup/filter/sort/
+  aggregate/write nodes and any non-table emit. The evaluator loads the right
+  sheet as a cached-value frame, reuses exact lookup key rules (no coercion,
+  wildcards or approximate matching, exact decimal numeric identity), rejects
+  duplicate right keys with a typed error, allows duplicate left keys and
+  preserves left-row order. Rules evidence withholds approximate/fuzzy join
+  wording, repeated join or projection clauses and aliases containing projection
+  cues instead of reducing them to a partial join. Join plans are evaluator-only:
+  formula generation returns `None` for their table shape.
 * `planning/a1.py` provides one bounded A1 cell/range parser for scan ranges and
   write targets.
 * `planning/serialization.py` uses canonical JSON, reports malformed payloads as

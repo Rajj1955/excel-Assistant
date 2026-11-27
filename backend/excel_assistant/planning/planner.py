@@ -42,6 +42,9 @@ from excel_assistant.schemas.nlu import (
     DetectedEntity,
     EntityKind,
     Intent,
+    JoinKind,
+    JoinProjectionSpec,
+    JoinSpec,
     LookupSpec,
     NLUResult,
     ResolutionTrace,
@@ -55,6 +58,9 @@ from excel_assistant.schemas.plan import (
     FieldRef,
     FilterGroup,
     FilterNode,
+    JoinHow,
+    JoinNode,
+    JoinProjection,
     LogicalCombine,
     LookupMode,
     LookupNode,
@@ -82,6 +88,16 @@ _LOOKUP_WARNING_PREFIXES: Final[tuple[str, ...]] = (
     "unsupported-lookup-value:",
     "unsupported-lookup-approximate:",
 )
+_JOIN_WARNING_PREFIXES: Final[tuple[str, ...]] = (
+    "ambiguous-join-evidence:",
+    "missing-join-type:",
+    "missing-join-left-sheet:",
+    "missing-join-right-sheet:",
+    "missing-join-left-key:",
+    "missing-join-right-key:",
+    "missing-join-projection:",
+    "unsupported-join-evidence:",
+)
 _BLOCKING_PREFIXES: Final[tuple[str, ...]] = (
     "unresolved-filter-field:",
     "missing-value-filter:",
@@ -93,9 +109,10 @@ _BLOCKING_PREFIXES: Final[tuple[str, ...]] = (
     "ambiguous-exclusion-field:",
     "aggregate-comparison:",
     "negation-without-predicate:",
-    # Checkpoint 1 lookup evidence is advisory to Phase 1, but the Phase 2
-    # planner maps each of these warnings to a specific typed rejection.
+    # Checkpoint 1 lookup and Checkpoint B join evidence are advisory to
+    # Phase 1, but the Phase 2 planner maps each warning to a typed rejection.
     *_LOOKUP_WARNING_PREFIXES,
+    *_JOIN_WARNING_PREFIXES,
 )
 _SUPPORTED_INTENTS: Final[frozenset[Intent]] = frozenset(
     {
@@ -105,6 +122,7 @@ _SUPPORTED_INTENTS: Final[frozenset[Intent]] = frozenset(
         Intent.FORMULA_WRITE,
         Intent.SCHEMA_QUERY,
         Intent.LOOKUP,
+        Intent.JOIN,
     }
 )
 _CELL_RE: Final[re.Pattern[str]] = re.compile(
@@ -127,6 +145,16 @@ def _lookup_rejection_reason(warning: str) -> PlanRejectionReason:
     if warning.startswith("unsupported-lookup-value:") or warning.startswith(
         "unsupported-lookup-approximate:"
     ):
+        return PlanRejectionReason.INVALID_VALUE
+    return PlanRejectionReason.MISSING_PARAMETER
+
+
+def _join_rejection_reason(warning: str) -> PlanRejectionReason:
+    """Map Checkpoint B join evidence to a precise plan rejection reason."""
+
+    if warning.startswith("ambiguous-join-evidence:"):
+        return PlanRejectionReason.AMBIGUOUS_FIELD
+    if warning.startswith("unsupported-join-evidence:"):
         return PlanRejectionReason.INVALID_VALUE
     return PlanRejectionReason.MISSING_PARAMETER
 
@@ -197,17 +225,22 @@ class OperationPlanner:
                 source=decision.source.value,
             )
 
-        # Lookup warnings are handled inside the Phase 2 lookup builder so each
-        # one produces a specific typed rejection. At Phase 1, intent phase
+        # Lookup and join warnings are handled inside their Phase 2 builders so
+        # each one produces a specific typed rejection. At Phase 1, intent phase
         # gating still runs first, so this narrow exception cannot authorise
         # execution.
+        deferred_prefixes: tuple[str, ...] = ()
+        if result.intent is Intent.LOOKUP:
+            deferred_prefixes = _LOOKUP_WARNING_PREFIXES
+        elif result.intent is Intent.JOIN:
+            deferred_prefixes = _JOIN_WARNING_PREFIXES
         planning_warnings = (
             tuple(
                 warning
                 for warning in warnings
-                if not warning.startswith(_LOOKUP_WARNING_PREFIXES)
+                if not warning.startswith(deferred_prefixes)
             )
-            if result.intent is Intent.LOOKUP
+            if deferred_prefixes
             else warnings
         )
         blocker = _first_blocker(planning_warnings)
@@ -321,6 +354,8 @@ class OperationPlanner:
 
         if intent is Intent.LOOKUP:
             return self._build_lookup_plan(decision, schema)
+        if intent is Intent.JOIN:
+            return self._build_join_plan(decision, schema)
 
         sheet_hint = self._sheet_hint(result, schema)
         resolver = FieldResolver(
@@ -609,6 +644,241 @@ class OperationPlanner:
             raise with_traces(exc, resolver.traces) from exc
         except ValidationError as exc:
             raise with_traces(validation_error(exc), resolver.traces) from exc
+
+    def _build_join_plan(
+        self,
+        decision: ConfidenceDecision,
+        schema: WorkbookSchema,
+    ) -> tuple[OperationPlan, tuple[ResolutionTrace, ...]]:
+        """Build the exact ``Scan -> Join -> Emit(TABLE)`` AST."""
+
+        result = decision.result
+        join = result.join
+        if join is None:
+            raise planning_error(
+                PlanRejectionReason.MISSING_PARAMETER,
+                "a join decision requires structured join evidence",
+                intent=result.intent.value,
+            )
+
+        blocker = _first_blocker(join.warnings)
+        if blocker is not None:
+            raise planning_error(
+                _join_rejection_reason(blocker),
+                f"join evidence blocks planning: {blocker}",
+                evidence=blocker,
+            )
+        if join.how is None or join.how not in set(JoinKind):
+            raise planning_error(
+                PlanRejectionReason.INVALID_VALUE,
+                "only explicit INNER and LEFT joins are supported",
+                parameter="how",
+                value=None if join.how is None else join.how.value,
+            )
+        if join.left_sheet is None or join.right_sheet is None:
+            missing = "left_sheet" if join.left_sheet is None else "right_sheet"
+            raise planning_error(
+                PlanRejectionReason.MISSING_PARAMETER,
+                f"a join requires a resolved {missing} worksheet",
+                parameter=missing,
+            )
+        if join.left_key is None or join.right_key is None:
+            missing = "left_key" if join.left_key is None else "right_key"
+            raise planning_error(
+                PlanRejectionReason.MISSING_PARAMETER,
+                f"a join requires a resolved {missing} field",
+                parameter=missing,
+            )
+        if not join.projections:
+            raise planning_error(
+                PlanRejectionReason.MISSING_PARAMETER,
+                "a join requires at least one explicit projected field",
+                parameter="projections",
+            )
+        if result.conditions or result.condition_group is not None:
+            raise planning_error(
+                PlanRejectionReason.INVALID_PLAN,
+                "join plans cannot include filter conditions",
+                intent=result.intent.value,
+            )
+        if result.sorts or result.aggregate_function is not None or result.lookup is not None:
+            raise planning_error(
+                PlanRejectionReason.INVALID_PLAN,
+                "join plans cannot combine sorting, aggregation or lookup operations",
+                intent=result.intent.value,
+            )
+
+        left_sheet = self._named_sheet(
+            join.left_sheet, schema, role="join left sheet"
+        )
+        right_sheet = self._named_sheet(
+            join.right_sheet, schema, role="join right sheet"
+        )
+        if left_sheet.casefold() == right_sheet.casefold():
+            raise planning_error(
+                PlanRejectionReason.INVALID_PLAN,
+                "a join requires two distinct worksheets",
+                left_sheet=left_sheet,
+                right_sheet=right_sheet,
+            )
+
+        left_resolver = FieldResolver(
+            self.config,
+            schema,
+            preferred_sheet=left_sheet,
+            resolutions=result.resolutions,
+        )
+        right_resolver = FieldResolver(
+            self.config,
+            schema,
+            preferred_sheet=right_sheet,
+            resolutions=result.resolutions,
+        )
+
+        def traces() -> tuple[ResolutionTrace, ...]:
+            return left_resolver.traces + right_resolver.traces
+
+        try:
+            left_key = left_resolver.resolve(join.left_key)
+            right_key = right_resolver.resolve(join.right_key)
+            if left_key.sheet != left_sheet or right_key.sheet != right_sheet:
+                raise planning_error(
+                    PlanRejectionReason.INVALID_PLAN,
+                    "join keys must resolve to their respective worksheets",
+                    left_sheet=left_sheet,
+                    right_sheet=right_sheet,
+                    left_key=left_key.key,
+                    right_key=right_key.key,
+                )
+            left_key_type = self._check_join_key(left_key, schema)
+            right_key_type = self._check_join_key(right_key, schema)
+            if left_key_type != right_key_type:
+                raise planning_error(
+                    PlanRejectionReason.INVALID_FIELD_TYPE,
+                    "join keys must have the same workbook column type; "
+                    "exact matching never coerces between types",
+                    left_key=left_key.key,
+                    right_key=right_key.key,
+                    left_type=getattr(left_key_type, "value", left_key_type),
+                    right_type=getattr(right_key_type, "value", right_key_type),
+                )
+
+            projections: list[JoinProjection] = []
+            for projection in join.projections:
+                field = self._resolve_join_projection(
+                    projection,
+                    left_resolver,
+                    right_resolver,
+                    left_sheet=left_sheet,
+                    right_sheet=right_sheet,
+                )
+                projections.append(
+                    JoinProjection(
+                        field=field,
+                        alias=projection.alias,
+                        side="left" if field.sheet == left_sheet else "right",
+                    )
+                )
+            aliases = [item.alias.casefold() for item in projections]
+            if len(aliases) != len(set(aliases)):
+                raise planning_error(
+                    PlanRejectionReason.AMBIGUOUS_FIELD,
+                    "join projection aliases must be unique case-insensitively",
+                    aliases=aliases,
+                )
+
+            nodes = (
+                ScanNode(id="scan1", sheet=left_sheet),
+                JoinNode(
+                    id="join1",
+                    left_sheet=left_sheet,
+                    right_sheet=right_sheet,
+                    left_key=left_key,
+                    right_key=right_key,
+                    how=JoinHow(join.how.value),
+                    projections=tuple(projections),
+                ),
+                EmitNode(id="emit1", kind=EmitKind.TABLE, source_node="join1"),
+            )
+            plan = OperationPlan(
+                plan_id=self._plan_id(nodes),
+                query=decision.raw_query,
+                nodes=nodes,  # type: ignore[arg-type]
+            )
+            return plan, traces()
+        except PlanningError as exc:
+            raise with_traces(exc, traces()) from exc
+        except ValidationError as exc:
+            raise with_traces(validation_error(exc), traces()) from exc
+
+    def _check_join_key(self, field: FieldRef, schema: WorkbookSchema) -> object:
+        column = schema.column_by_key(field.key)
+        if column is None:
+            raise planning_error(
+                PlanRejectionReason.UNRESOLVED_FIELD,
+                f"join key {field.key!r} is not present in the workbook schema",
+                field=field.key,
+            )
+        column_type = getattr(column, "data_type")
+        if not comparable_column_type(column_type):
+            raise planning_error(
+                PlanRejectionReason.INVALID_FIELD_TYPE,
+                f"join key {field.key!r} has unusable type "
+                f"{getattr(column_type, 'value', column_type)}",
+                field=field.key,
+            )
+        return column_type
+
+    @staticmethod
+    def _resolve_join_projection(
+        projection: JoinProjectionSpec,
+        left_resolver: FieldResolver,
+        right_resolver: FieldResolver,
+        *,
+        left_sheet: str,
+        right_sheet: str,
+    ) -> FieldRef:
+        """Resolve one projection without guessing between two worksheets."""
+
+        candidates: list[FieldRef] = []
+        failures: list[PlanningError] = []
+        sides = (
+            (("left", left_resolver, left_sheet),)
+            if projection.side == "left"
+            else (("right", right_resolver, right_sheet),)
+            if projection.side == "right"
+            else (
+                ("left", left_resolver, left_sheet),
+                ("right", right_resolver, right_sheet),
+            )
+        )
+        for _, resolver, sheet in sides:
+            try:
+                field = resolver.resolve(projection.field)
+            except PlanningError as exc:
+                failures.append(exc)
+                continue
+            if field.sheet == sheet:
+                candidates.append(field)
+        unique = {field.key: field for field in candidates}
+        if len(unique) > 1:
+            raise planning_error(
+                PlanRejectionReason.AMBIGUOUS_FIELD,
+                f"projection field {projection.field.raw_text!r} matches both "
+                "join worksheets; qualify it as left.field or right.field",
+                field=projection.field.raw_text,
+                candidates=sorted(unique),
+            )
+        if unique:
+            return next(iter(unique.values()))
+        if failures:
+            raise failures[0]
+        raise planning_error(
+            PlanRejectionReason.UNRESOLVED_FIELD,
+            f"projection field {projection.field.raw_text!r} did not resolve to "
+            "either join worksheet",
+            field=projection.field.raw_text,
+        )
 
     @staticmethod
     def _named_sheet(

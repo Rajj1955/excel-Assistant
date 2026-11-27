@@ -39,6 +39,7 @@ QUERIES = [
     "median salary",
     "create a bar chart of salary by department",
     "pivot table of salary by department",
+    "inner join Orders with Customers on customer id select order id as order_id",
 ]
 
 

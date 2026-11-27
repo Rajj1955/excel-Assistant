@@ -293,8 +293,22 @@ class LookupNode(BaseModel):
     approximate: bool = False
 
 
+class JoinProjection(BaseModel):
+    """One projected join output column with a caller-visible alias."""
+
+    model_config = ConfigDict(frozen=True)
+
+    field: FieldRef
+    alias: str = Field(min_length=1)
+    side: Literal["left", "right"]
+
+
 class JoinNode(BaseModel):
-    """Phase 2 contract for cross-sheet joins."""
+    """Phase 2 contract for exact, scalar-keyed cross-sheet joins.
+
+    ``projections`` defaults to an empty tuple for AST-schema compatibility;
+    the validation gate requires at least one explicit projection.
+    """
 
     model_config = ConfigDict(frozen=True)
 
@@ -305,6 +319,14 @@ class JoinNode(BaseModel):
     left_key: FieldRef
     right_key: FieldRef
     how: JoinHow = JoinHow.INNER
+    projections: tuple[JoinProjection, ...] = ()
+
+    @model_validator(mode="after")
+    def _check_aliases(self) -> "JoinNode":
+        aliases = [item.alias.casefold() for item in self.projections]
+        if len(aliases) != len(set(aliases)):
+            raise ValueError("join projection aliases must be unique case-insensitively")
+        return self
 
 
 class ChartNode(BaseModel):
