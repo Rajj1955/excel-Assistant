@@ -13,6 +13,8 @@ from excel_assistant.schemas.confidence import (
 )
 from excel_assistant.schemas.nlu import (
     AggregateFunction,
+    ChartKind,
+    ChartSpec,
     ConditionSpec,
     ConfidenceReport,
     DetectedEntity,
@@ -141,6 +143,33 @@ def make_result(
         resolutions=resolutions,
         warnings=warnings,
     )
+
+
+def make_chart_result(
+    query: str = "create a bar chart of salary by department",
+    *,
+    chart_type: ChartKind | None = ChartKind.BAR,
+    category: str | None = "department",
+    values: tuple[str, ...] = ("salary",),
+    title: str | None = None,
+    warnings: tuple[str, ...] = (),
+) -> NLUResult:
+    """Build rules-shaped chart evidence for planner/validator tests."""
+
+    spec = ChartSpec(
+        chart_type=chart_type,
+        category_field=(
+            make_entity(category) if category is not None else None
+        ),
+        value_fields=tuple(make_entity(value) for value in values),
+        title=title,
+        warnings=warnings,
+    )
+    return make_result(
+        Intent.CREATE_CHART,
+        raw_query=query,
+        warnings=warnings,
+    ).model_copy(update={"chart": spec})
 
 
 def make_report() -> ConfidenceReport:

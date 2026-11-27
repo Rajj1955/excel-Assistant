@@ -80,6 +80,17 @@ _JOIN_PARAMETER_WARNING_PREFIXES: tuple[str, ...] = (
     "unsupported-join-evidence:",
 )
 
+# Phase 3A chart evidence is unresolved until a supported type, exactly one
+# category and at least one value field are present. A semantic prediction
+# supplies intent only; it can never author a chart spec.
+_CHART_PARAMETER_WARNING_PREFIXES: tuple[str, ...] = (
+    "ambiguous-chart-evidence:",
+    "missing-chart-type:",
+    "unsupported-chart-type:",
+    "missing-chart-category:",
+    "missing-chart-value:",
+)
+
 
 class SemanticPredictor(Protocol):
     """Minimal interface the orchestrator needs from a semantic fallback."""
@@ -172,6 +183,21 @@ def _params_sufficient(result: NLUResult, intent: Intent | None = None) -> bool:
         warnings = result.warnings + join.warnings
         return not any(
             warning.startswith(_JOIN_PARAMETER_WARNING_PREFIXES)
+            for warning in warnings
+        )
+    if target is Intent.CREATE_CHART:
+        chart = result.chart
+        if chart is None:
+            return False
+        if (
+            chart.chart_type is None
+            or chart.category_field is None
+            or not chart.value_fields
+        ):
+            return False
+        warnings = result.warnings + chart.warnings
+        return not any(
+            warning.startswith(_CHART_PARAMETER_WARNING_PREFIXES)
             for warning in warnings
         )
     return False

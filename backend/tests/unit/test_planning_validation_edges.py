@@ -164,7 +164,7 @@ def test_rejects_terminal_that_is_not_last(config: AppConfig) -> None:
         AggregateNode(id="aggregate1", function=AggregateFunction.COUNT, field=None),
     )
     error = _failure(plan, config, make_schema())
-    assert "ends with an emit or write" in error.message
+    assert "ends with an emit, write or chart" in error.message
 
 
 def test_rejects_write_not_sourced_from_a_formula_emit(config: AppConfig) -> None:

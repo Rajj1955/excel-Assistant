@@ -502,6 +502,13 @@ single-sheet and cross-sheet lookups. Checkpoint B adds exact cross-sheet joins:
 preserved left-row order and evaluator-emitted tables. Joins remain phase-gated
 and produce no Excel formula; they reuse the table writer.
 
+Phase 3 begins with Checkpoint 3A: deterministic static `BAR`, `COLUMN` and
+`LINE` charts from cached cell values, written only by the safe writer to a
+configurable helper sheet. Charts require phase 3, are never converted to
+formulas, and expose matching placement metadata in `ExecutionResult.chart`.
+Pie/doughnut/scatter/area, combo charts, secondary axes, chart sheets and
+Phase 4 pivots remain out of scope.
+
 ## Guarantees and limits
 
 * No network access during normal queries: offline environment defaults are

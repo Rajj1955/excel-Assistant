@@ -28,6 +28,8 @@ from excel_assistant.schemas.nlu import ComparisonOperator
 from excel_assistant.schemas.plan import (
     NODE_PHASE,
     AggregateNode,
+    ChartNode,
+    ChartType,
     Condition,
     EmitKind,
     EmitNode,
@@ -55,9 +57,13 @@ from excel_assistant.schemas.planning import (
 from excel_assistant.schemas.workbook import ColumnType, WorkbookSchema
 
 _SUPPORTED_SCHEMA_VERSIONS = frozenset({1})
-# Checkpoint 2 unlocks exact scalar lookups and Checkpoint B unlocks exact
-# table joins. Chart and pivot are later phases and are phase-gated above.
-_UNSUPPORTED_NODE_KINDS = frozenset({NodeKind.CHART, NodeKind.PIVOT})
+# Checkpoint 2 unlocks exact scalar lookups, Checkpoint B unlocks exact table
+# joins, and Phase 3A admits chart nodes only when the configured phase is 3 or
+# later. Native pivot nodes remain outside every supported phase.
+_UNSUPPORTED_NODE_KINDS = frozenset({NodeKind.PIVOT})
+_PHASE_3A_CHART_TYPES = frozenset(
+    {ChartType.BAR, ChartType.COLUMN, ChartType.LINE}
+)
 _ORDERED_OPERATORS = frozenset(
     {
         ComparisonOperator.GT,
@@ -318,6 +324,115 @@ def _check_lookup_literal(
             column_type=getattr(column_type, "value", column_type),
             value=repr(value),
         )
+
+
+def _check_chart_shape(nodes: Sequence[BaseModel]) -> None:
+    """Require the exact Phase 3A ``Scan -> Chart`` terminal shape."""
+
+    charts = [node for node in nodes if isinstance(node, ChartNode)]
+    if not charts:
+        return
+    if len(charts) != 1:
+        raise _invalid(
+            f"a chart plan has exactly one chart node, got {len(charts)}",
+            chart_node_count=len(charts),
+        )
+
+    forbidden = tuple(
+        node.id
+        for node in nodes
+        if not isinstance(node, (ScanNode, ChartNode))
+    )
+    if forbidden:
+        raise _invalid(
+            "chart plans admit only one scan node and one chart node; "
+            f"found unsupported nodes: {', '.join(forbidden)}",
+            node=forbidden[0],
+            forbidden_nodes=forbidden,
+        )
+
+    chart = charts[0]
+    if nodes[-1] is not chart:
+        raise _invalid(
+            "a chart node must be the terminal node of its plan",
+            node=chart.id,
+        )
+    scan = nodes[0]
+    if not isinstance(scan, ScanNode) or chart.source_node != scan.id:
+        raise _invalid(
+            f"chart node {chart.id!r} must source the plan's scan node",
+            node=chart.id,
+            source_node=chart.source_node,
+            scan_node=getattr(scan, "id", None),
+        )
+
+
+def _check_chart_node(
+    node: ChartNode,
+    schema: WorkbookSchema,
+    *,
+    scan_sheet: str,
+) -> None:
+    """Validate one Phase 3A chart node without repairing its payload."""
+
+    if node.chart_type not in _PHASE_3A_CHART_TYPES:
+        raise planning_error(
+            PlanRejectionReason.INVALID_VALUE,
+            f"chart type {node.chart_type.value!r} is not supported in Phase 3A",
+            node=node.id,
+            chart_type=node.chart_type.value,
+            supported=sorted(kind.value for kind in _PHASE_3A_CHART_TYPES),
+        )
+    if node.category_field is None:
+        raise planning_error(
+            PlanRejectionReason.MISSING_PARAMETER,
+            f"chart node {node.id!r} requires exactly one category field",
+            node=node.id,
+        )
+    if not node.value_fields:
+        raise planning_error(
+            PlanRejectionReason.MISSING_PARAMETER,
+            f"chart node {node.id!r} requires at least one value field",
+            node=node.id,
+        )
+
+    keys = [field.key for field in node.value_fields]
+    if len(set(keys)) != len(keys):
+        raise planning_error(
+            PlanRejectionReason.AMBIGUOUS_FIELD,
+            f"chart node {node.id!r} has duplicate value fields",
+            node=node.id,
+            value_fields=keys,
+        )
+    if node.category_field.key in keys:
+        raise planning_error(
+            PlanRejectionReason.INVALID_PLAN,
+            f"chart node {node.id!r} cannot reuse its category as a value field",
+            node=node.id,
+            field=node.category_field.key,
+        )
+
+    for field in (node.category_field, *node.value_fields):
+        column = _check_field_usable(field, schema, node_id=node.id)
+        if getattr(column, "sheet", None) != scan_sheet:
+            raise planning_error(
+                PlanRejectionReason.INVALID_PLAN,
+                f"chart field {field.key!r} must belong to the scanned sheet",
+                node=node.id,
+                field=field.key,
+                scan_sheet=scan_sheet,
+            )
+    for field in node.value_fields:
+        column = schema.column_by_key(field.key)
+        if column is None or getattr(column, "data_type") is not ColumnType.NUMERIC:
+            actual = None if column is None else getattr(column, "data_type").value
+            raise planning_error(
+                PlanRejectionReason.INVALID_FIELD_TYPE,
+                f"chart value field {field.key!r} must be numeric, got {actual}",
+                node=node.id,
+                field=field.key,
+                column_type=actual,
+            )
 
 
 def _check_lookup_shape(nodes: Sequence[BaseModel]) -> None:
@@ -850,6 +965,7 @@ def validate_plan(
             sheet=nodes[0].sheet,
         )
 
+    _check_chart_shape(nodes)
     _check_lookup_shape(nodes)
     _check_join_shape(nodes)
 
@@ -901,6 +1017,8 @@ def validate_plan(
                     node_id=node.id,
                     earlier_nodes=earlier,
                 )
+        elif isinstance(node, ChartNode):
+            _check_chart_node(node, schema, scan_sheet=nodes[0].sheet)
         elif isinstance(node, LookupNode):
             _check_lookup_node(node, schema, scan_sheet=nodes[0].sheet)
         elif isinstance(node, JoinNode):
@@ -993,7 +1111,7 @@ def validate_plan(
         else:  # pragma: no cover - future phase nodes are rejected above
             raise _invalid(f"unknown node type {kind.value!r}", node=node.id)
 
-        if isinstance(node, WriteNode) or (
+        if isinstance(node, (WriteNode, ChartNode)) or (
             isinstance(node, EmitNode) and node.kind is not EmitKind.FORMULA
         ):
             terminal_count += 1
@@ -1001,12 +1119,14 @@ def validate_plan(
         previous_id = node.id
 
     if terminal_count != 1:
-        raise _invalid("a valid plan has exactly one terminal emit or write node")
-    if not isinstance(nodes[-1], (EmitNode, WriteNode)):
-        raise _invalid("a valid plan ends with an emit or write node")
+        raise _invalid("a valid plan has exactly one terminal emit, write or chart node")
+    if not isinstance(nodes[-1], (EmitNode, WriteNode, ChartNode)):
+        raise _invalid("a valid plan ends with an emit, write or chart node")
 
     terminal = nodes[-1]
-    if isinstance(terminal, WriteNode):
+    if isinstance(terminal, ChartNode):
+        pass
+    elif isinstance(terminal, WriteNode):
         source = plan.node(str(terminal.source_node))
         if not isinstance(source, EmitNode) or source.kind is not EmitKind.FORMULA:
             raise _invalid(

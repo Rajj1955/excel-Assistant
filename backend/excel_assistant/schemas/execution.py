@@ -22,6 +22,7 @@ from excel_assistant.enums import (
     RecalcState,
     WritePolicy,
 )
+from excel_assistant.schemas.plan import ChartType
 
 
 class ExecutionStatus(StrEnum):
@@ -202,6 +203,61 @@ class TableResult(BaseModel):
         return len(self.rows)
 
 
+class ChartSeries(BaseModel):
+    """One deterministic numeric series destined for a helper worksheet."""
+
+    model_config = ConfigDict(frozen=True)
+
+    name: str = Field(min_length=1)
+    values: tuple[float | None, ...]
+
+
+class ChartData(BaseModel):
+    """JSON-safe chart data evaluated independently from cached cell values."""
+
+    model_config = ConfigDict(frozen=True)
+
+    node_id: str = Field(min_length=1)
+    chart_type: ChartType
+    title: str | None = None
+    source_sheet: str = Field(min_length=1)
+    category_header: str = Field(min_length=1)
+    categories: tuple[str | int | float | bool | None, ...] = Field(min_length=1)
+    value_headers: tuple[str, ...] = Field(min_length=1)
+    series: tuple[ChartSeries, ...] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _check_series_shape(self) -> "ChartData":
+        if self.chart_type not in {ChartType.BAR, ChartType.COLUMN, ChartType.LINE}:
+            raise ValueError("Phase 3A supports only bar, column and line charts")
+        if len(self.value_headers) != len(self.series):
+            raise ValueError("chart value headers and series must have equal length")
+        if any(len(item.values) != len(self.categories) for item in self.series):
+            raise ValueError("every chart series must match the category count")
+        return self
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def row_count(self) -> int:
+        return len(self.categories)
+
+
+class ChartArtifact(BaseModel):
+    """Deterministic workbook placement metadata for a written static chart."""
+
+    model_config = ConfigDict(frozen=True)
+
+    chart_type: ChartType
+    title: str | None = None
+    source_sheet: str = Field(min_length=1)
+    sheet_name: str = Field(min_length=1)
+    anchor_cell: str = Field(min_length=1)
+    category_header: str = Field(min_length=1)
+    value_headers: tuple[str, ...] = Field(min_length=1)
+    series_count: int = Field(ge=1)
+    row_count: int = Field(ge=1)
+
+
 class ExecutionResult(BaseModel):
     """What the executor returns to the pipeline / UI layer."""
 
@@ -213,6 +269,7 @@ class ExecutionResult(BaseModel):
     formula_written: bool | None = None
     value: IndependentValue | None = None
     table: TableResult | None = None
+    chart: ChartArtifact | None = None
     output_path: str | None = None
     write_policy: WritePolicy = WritePolicy.COPY_ONLY
     audit: AuditEntry | None = None

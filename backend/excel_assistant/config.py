@@ -8,6 +8,7 @@ package, which keeps the values tunable against the training/validation sets.
 from __future__ import annotations
 
 import os
+import re
 from enum import StrEnum
 from pathlib import Path
 from typing import Literal, TypeVar
@@ -127,7 +128,26 @@ class WriteConfig(BaseModel):
     output_suffix: str = "_assistant"
     results_sheet_name: str = "Assistant Results"
     table_sheet_name: str = Field(default="Assistant Table", min_length=1)
+    chart_sheet_name: str = Field(default="Assistant Charts", min_length=1)
+    chart_anchor_cell: str = Field(default="E2", min_length=1)
     create_backup_in_place: bool = True
+
+    @model_validator(mode="after")
+    def _check_chart_settings(self) -> "WriteConfig":
+        if len(self.chart_sheet_name) > 31 or re.search(r"[\\/*?:\[\]]", self.chart_sheet_name):
+            raise ValueError("write.chart_sheet_name is not a valid Excel sheet name")
+        if re.fullmatch(r"[A-Za-z]{1,3}[1-9][0-9]{0,6}", self.chart_anchor_cell) is None:
+            raise ValueError("write.chart_anchor_cell must be a canonical A1 cell reference")
+        existing_helpers = {
+            self.results_sheet_name.strip().casefold(),
+            self.table_sheet_name.strip().casefold(),
+        }
+        if self.chart_sheet_name.strip().casefold() in existing_helpers:
+            raise ValueError(
+                "write.chart_sheet_name must differ from write.results_sheet_name "
+                "and write.table_sheet_name"
+            )
+        return self
 
 
 class FormulaConfig(BaseModel):
@@ -385,7 +405,13 @@ def load_config(*, backend_root: Path | None = None) -> AppConfig:
     write = WriteConfig(
         default_policy=_enum_env(
             "EXCEL_ASSISTANT_WRITE_POLICY", WritePolicy, WritePolicy.COPY_ONLY
-        )
+        ),
+        chart_sheet_name=(
+            _env("EXCEL_ASSISTANT_CHART_SHEET") or "Assistant Charts"
+        ),
+        chart_anchor_cell=(
+            _env("EXCEL_ASSISTANT_CHART_ANCHOR") or "E2"
+        ),
     )
     formula = FormulaConfig(
         compatibility=_enum_env(

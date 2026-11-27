@@ -23,6 +23,7 @@ from typing import Final
 
 from excel_assistant.config import AppConfig, ConfidenceConfig, load_config
 from excel_assistant.errors import QueryTooComplexError
+from excel_assistant.nlu.charts import parse_chart_evidence
 from excel_assistant.nlu.conditions import ConditionParseResult, parse_conditions
 from excel_assistant.nlu.entities import EntityExtraction, extract_entities
 from excel_assistant.nlu.joins import parse_join_evidence
@@ -823,6 +824,11 @@ class RuleEngine:
             if decision.intent is Intent.JOIN
             else None
         )
+        chart = (
+            parse_chart_evidence(preprocessed)
+            if decision.intent is Intent.CREATE_CHART
+            else None
+        )
         modifiers = _lookup_negation_modifier(
             preprocessed,
             negation,
@@ -845,6 +851,8 @@ class RuleEngine:
             warnings.extend(lookup.warnings)
         if join is not None:
             warnings.extend(join.warnings)
+        if chart is not None:
+            warnings.extend(chart.warnings)
         if modifiers.negated and not any(
             warning.startswith("operation-negated:") for warning in warnings
         ):
@@ -875,6 +883,7 @@ class RuleEngine:
             modifiers=modifiers,
             lookup=lookup.spec if lookup is not None else None,
             join=join.spec if join is not None else None,
+            chart=chart.spec if chart is not None else None,
             layer=NLULayer.RULES,
             warnings=_dedupe(warnings),
         )

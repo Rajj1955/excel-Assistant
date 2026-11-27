@@ -54,6 +54,13 @@ Findings are informational: they tell the user what may not survive, and the
 signatures, keep the original as the system of record and treat the generated
 `_assistant` copy as an analysis artefact.
 
+**Phase 3A chart note.** Static `BAR`, `COLUMN` and `LINE` charts requested at
+phase 3 or later are re-created from cached values in a deterministic helper
+worksheet. They are snapshots: later edits to the source workbook do not update
+them. Existing charts on original sheets are still subject to the load/save
+risk above; the helper sheet is intentionally replaced on each chart write and
+reports `chart-sheet-replaced`.
+
 ---
 
 ## 3. The backend does not calculate formulas
@@ -180,7 +187,9 @@ responses rather than degraded behaviour:
 
 * Native PivotTables, slicers, timelines and pivot refresh (Phase 4 emits
   static summary tables plus a `PivotRecipe`).
-* Chart creation before Phase 3.
+* Chart creation before Phase 3, and chart types other than Phase 3A's
+  `BAR`/`COLUMN`/`LINE` (pie/doughnut/scatter/area, combo, secondary axes and
+  chart sheets remain unsupported).
 * Approximate and table-returning lookups remain unsupported.
 * Any LLM call, cloud service or network request.
 * Recalculation of the workbook by the backend.

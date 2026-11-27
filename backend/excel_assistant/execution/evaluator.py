@@ -28,10 +28,11 @@ import pandas as pd
 
 from excel_assistant.config import AppConfig
 from excel_assistant.errors import ExecutionError
-from excel_assistant.schemas.execution import IndependentValue
+from excel_assistant.schemas.execution import ChartData, ChartSeries, IndependentValue
 from excel_assistant.schemas.nlu import AggregateFunction, ComparisonOperator, LogicalOperator
 from excel_assistant.schemas.plan import (
     AggregateNode,
+    ChartNode,
     Condition,
     EmitKind,
     EmitNode,
@@ -127,6 +128,7 @@ class EvaluationOutcome:
     frame: Any | None
     node_values: Mapping[str, IndependentValue]
     warnings: tuple[str, ...]
+    chart: ChartData | None = None
 
 
 class _ScalarSignal(Exception):
@@ -159,6 +161,7 @@ class _State:
     frames: dict[str, pd.DataFrame] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
     previous_id: str | None = None
+    chart: ChartData | None = None
 
 
 def evaluate_plan(
@@ -248,6 +251,11 @@ def evaluate_plan(
                     state, node.id, getattr(node, "source_node", None)
                 )
                 state.frames[node.id] = _evaluate_join(state, node, current)
+            elif isinstance(node, ChartNode):
+                state.chart = _evaluate_chart(state, node)
+                final_value = IndependentValue(value=state.chart.row_count)
+                final_frame = None
+                state.node_values[node.id] = final_value
             elif isinstance(node, EmitNode):
                 source_id = node.source_node or state.previous_id
                 if source_id is None:
@@ -285,6 +293,7 @@ def evaluate_plan(
             frame=None,
             node_values=MappingProxyType(dict(state.node_values)),
             warnings=tuple(state.warnings),
+            chart=state.chart,
         )
 
     if final_value is None:  # pragma: no cover - validated plans always terminate
@@ -294,6 +303,7 @@ def evaluate_plan(
         frame=final_frame,
         node_values=MappingProxyType(dict(state.node_values)),
         warnings=tuple(state.warnings),
+        chart=state.chart,
     )
 
 
@@ -430,6 +440,118 @@ def _build_scan_frame(
         labels,
         {column.key: column for column in selected},
         warnings,
+    )
+
+
+# -- deterministic chart helpers --------------------------------------------
+
+
+def _chart_category_value(value: object, *, field_key: str) -> str | int | float | bool | None:
+    """Convert one cached category cell to a JSON-safe chart label."""
+
+    if _is_excel_error(value):
+        raise ExecutionError(
+            f"chart category field {field_key!r} contains an Excel error",
+            details={"field": field_key, "error": str(value).strip().upper()},
+        )
+    if value is None or value is pd.NA:
+        return None
+    if isinstance(value, (bool, np.bool_)):
+        return bool(value)
+    if isinstance(value, (int, np.integer)):
+        return int(value)
+    if isinstance(value, (float, np.floating)):
+        number = float(value)
+        return None if math.isnan(number) else number
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+    if isinstance(value, str):
+        return value
+    raise ExecutionError(
+        f"chart category field {field_key!r} has an unsupported cached value type",
+        details={"field": field_key, "value_type": type(value).__name__},
+    )
+
+
+def _chart_numeric_values(
+    series: pd.Series,
+    *,
+    field_key: str,
+) -> tuple[float | None, ...]:
+    """Read numeric cached values without inventing zeros for blanks or errors."""
+
+    values: list[float | None] = []
+    for raw in series:
+        if _is_excel_error(raw):
+            raise ExecutionError(
+                f"chart value field {field_key!r} contains an Excel error",
+                details={"field": field_key, "error": str(raw).strip().upper()},
+            )
+        if raw is None or raw is pd.NA:
+            values.append(None)
+            continue
+        if isinstance(raw, (bool, np.bool_)):
+            raise ExecutionError(
+                f"chart value field {field_key!r} contains a boolean value",
+                details={"field": field_key},
+            )
+        try:
+            number = float(raw)
+        except (TypeError, ValueError) as exc:
+            raise ExecutionError(
+                f"chart value field {field_key!r} has a non-numeric cached value",
+                details={"field": field_key, "value_type": type(raw).__name__},
+            ) from exc
+        if math.isnan(number):
+            values.append(None)
+            continue
+        if not math.isfinite(number):
+            raise ExecutionError(
+                f"chart value field {field_key!r} has a non-finite cached value",
+                details={"field": field_key},
+            )
+        values.append(number)
+    return tuple(values)
+
+
+def _evaluate_chart(state: _State, node: ChartNode) -> ChartData:
+    """Build chart data from the cached scan frame, in scan-row order."""
+
+    if node.category_field is None:
+        raise ExecutionError(
+            f"chart node {node.id!r} has no category field",
+            details={"node": node.id},
+        )
+    current = _source_frame(state, node.id, node.source_node)
+    try:
+        category_label = state.labels[node.category_field.key]
+        value_labels = tuple(state.labels[field.key] for field in node.value_fields)
+    except KeyError as exc:
+        raise ExecutionError(
+            f"chart node {node.id!r} references a field outside the scan frame",
+            details={"node": node.id, "field": str(exc.args[0])},
+        ) from exc
+
+    categories = tuple(
+        _chart_category_value(value, field_key=node.category_field.key)
+        for value in current[category_label]
+    )
+    series = tuple(
+        ChartSeries(
+            name=label,
+            values=_chart_numeric_values(current[label], field_key=field.key),
+        )
+        for field, label in zip(node.value_fields, value_labels)
+    )
+    return ChartData(
+        node_id=node.id,
+        chart_type=node.chart_type,
+        title=node.title,
+        source_sheet=state.scan_sheet,
+        category_header=node.category_field.header or category_label,
+        categories=categories,
+        value_headers=value_labels,
+        series=series,
     )
 
 

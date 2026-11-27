@@ -37,6 +37,7 @@ from excel_assistant.planning.validation import validate_plan
 from excel_assistant.planning.value_binding import bind_value_evidence
 from excel_assistant.schemas.confidence import ConfidenceDecision, ConfidenceSource
 from excel_assistant.schemas.nlu import (
+    ChartKind,
     ConditionGroup,
     ConditionSpec,
     DetectedEntity,
@@ -53,6 +54,8 @@ from excel_assistant.schemas.nlu import (
 )
 from excel_assistant.schemas.plan import (
     AggregateNode,
+    ChartNode,
+    ChartType,
     EmitKind,
     EmitNode,
     FieldRef,
@@ -98,6 +101,16 @@ _JOIN_WARNING_PREFIXES: Final[tuple[str, ...]] = (
     "missing-join-projection:",
     "unsupported-join-evidence:",
 )
+_CHART_WARNING_PREFIXES: Final[tuple[str, ...]] = (
+    "ambiguous-chart-evidence:",
+    "missing-chart-type:",
+    "unsupported-chart-type:",
+    "missing-chart-category:",
+    "missing-chart-value:",
+)
+_SUPPORTED_CHART_TYPES: Final[frozenset[ChartKind]] = frozenset(
+    {ChartKind.BAR, ChartKind.COLUMN, ChartKind.LINE}
+)
 _BLOCKING_PREFIXES: Final[tuple[str, ...]] = (
     "unresolved-filter-field:",
     "missing-value-filter:",
@@ -113,6 +126,7 @@ _BLOCKING_PREFIXES: Final[tuple[str, ...]] = (
     # Phase 1, but the Phase 2 planner maps each warning to a typed rejection.
     *_LOOKUP_WARNING_PREFIXES,
     *_JOIN_WARNING_PREFIXES,
+    *_CHART_WARNING_PREFIXES,
 )
 _SUPPORTED_INTENTS: Final[frozenset[Intent]] = frozenset(
     {
@@ -123,6 +137,7 @@ _SUPPORTED_INTENTS: Final[frozenset[Intent]] = frozenset(
         Intent.SCHEMA_QUERY,
         Intent.LOOKUP,
         Intent.JOIN,
+        Intent.CREATE_CHART,
     }
 )
 _CELL_RE: Final[re.Pattern[str]] = re.compile(
@@ -155,6 +170,16 @@ def _join_rejection_reason(warning: str) -> PlanRejectionReason:
     if warning.startswith("ambiguous-join-evidence:"):
         return PlanRejectionReason.AMBIGUOUS_FIELD
     if warning.startswith("unsupported-join-evidence:"):
+        return PlanRejectionReason.INVALID_VALUE
+    return PlanRejectionReason.MISSING_PARAMETER
+
+
+def _chart_rejection_reason(warning: str) -> PlanRejectionReason:
+    """Map Phase 3A chart evidence to a precise plan rejection reason."""
+
+    if warning.startswith("ambiguous-chart-evidence:"):
+        return PlanRejectionReason.AMBIGUOUS_FIELD
+    if warning.startswith("unsupported-chart-type:"):
         return PlanRejectionReason.INVALID_VALUE
     return PlanRejectionReason.MISSING_PARAMETER
 
@@ -234,6 +259,8 @@ class OperationPlanner:
             deferred_prefixes = _LOOKUP_WARNING_PREFIXES
         elif result.intent is Intent.JOIN:
             deferred_prefixes = _JOIN_WARNING_PREFIXES
+        elif result.intent is Intent.CREATE_CHART:
+            deferred_prefixes = _CHART_WARNING_PREFIXES
         planning_warnings = (
             tuple(
                 warning
@@ -356,6 +383,8 @@ class OperationPlanner:
             return self._build_lookup_plan(decision, schema)
         if intent is Intent.JOIN:
             return self._build_join_plan(decision, schema)
+        if intent is Intent.CREATE_CHART:
+            return self._build_chart_plan(decision, schema)
 
         sheet_hint = self._sheet_hint(result, schema)
         resolver = FieldResolver(
@@ -644,6 +673,197 @@ class OperationPlanner:
             raise with_traces(exc, resolver.traces) from exc
         except ValidationError as exc:
             raise with_traces(validation_error(exc), resolver.traces) from exc
+
+    def _build_chart_plan(
+        self,
+        decision: ConfidenceDecision,
+        schema: WorkbookSchema,
+    ) -> tuple[OperationPlan, tuple[ResolutionTrace, ...]]:
+        """Build the deterministic Phase 3A ``Scan -> Chart`` AST."""
+
+        result = decision.result
+        chart = result.chart
+        if chart is None:
+            raise planning_error(
+                PlanRejectionReason.MISSING_PARAMETER,
+                "a chart decision requires structured chart evidence",
+                intent=result.intent.value,
+            )
+
+        blocker = _first_blocker(chart.warnings)
+        if blocker is not None:
+            raise planning_error(
+                _chart_rejection_reason(blocker),
+                f"chart evidence blocks planning: {blocker}",
+                evidence=blocker,
+            )
+        if (
+            chart.chart_type is None
+            or chart.chart_type not in _SUPPORTED_CHART_TYPES
+        ):
+            raise planning_error(
+                PlanRejectionReason.INVALID_VALUE,
+                "only explicit bar, column and line charts are supported",
+                parameter="chart_type",
+                value=None if chart.chart_type is None else chart.chart_type.value,
+            )
+        if chart.category_field is None:
+            raise planning_error(
+                PlanRejectionReason.MISSING_PARAMETER,
+                "a chart requires exactly one category field",
+                parameter="category_field",
+            )
+        if not chart.value_fields:
+            raise planning_error(
+                PlanRejectionReason.MISSING_PARAMETER,
+                "a chart requires at least one numeric value field",
+                parameter="value_fields",
+            )
+        if result.conditions or result.condition_group is not None:
+            raise planning_error(
+                PlanRejectionReason.INVALID_PLAN,
+                "Phase 3A chart plans cannot include filter conditions",
+                intent=result.intent.value,
+            )
+        if (
+            result.sorts
+            or result.aggregate_function is not None
+            or result.lookup is not None
+            or result.join is not None
+        ):
+            raise planning_error(
+                PlanRejectionReason.INVALID_PLAN,
+                "Phase 3A chart plans cannot combine sorting, aggregation, "
+                "lookup or join operations",
+                intent=result.intent.value,
+            )
+
+        sheet_hint = self._sheet_hint(result, schema)
+        resolver = FieldResolver(
+            self.config,
+            schema,
+            preferred_sheet=sheet_hint,
+            resolutions=result.resolutions,
+        )
+        try:
+            category_ref = resolver.resolve(chart.category_field)
+            value_refs = tuple(
+                resolver.resolve(entity) for entity in chart.value_fields
+            )
+            refs = (category_ref, *value_refs)
+            cache = {
+                chart.category_field: category_ref,
+                **{
+                    entity: ref
+                    for entity, ref in zip(chart.value_fields, value_refs)
+                },
+            }
+            sheet = sheet_hint or self._infer_sheet(cache, schema)
+            if any(ref.sheet != sheet for ref in refs):
+                raise planning_error(
+                    PlanRejectionReason.INVALID_PLAN,
+                    "all chart fields must resolve to one worksheet",
+                    sheet=sheet,
+                    fields=sorted({ref.key for ref in refs}),
+                )
+
+            value_keys = [ref.key for ref in value_refs]
+            if len(set(value_keys)) != len(value_keys):
+                raise planning_error(
+                    PlanRejectionReason.AMBIGUOUS_FIELD,
+                    "chart value fields must be distinct",
+                    value_fields=value_keys,
+                )
+            if category_ref.key in value_keys:
+                raise planning_error(
+                    PlanRejectionReason.INVALID_PLAN,
+                    "the chart category field cannot also be a value field",
+                    field=category_ref.key,
+                )
+            self._check_chart_fields(
+                category_ref,
+                value_refs,
+                schema,
+                node_id="chart1",
+            )
+
+            nodes = (
+                ScanNode(id="scan1", sheet=sheet),
+                ChartNode(
+                    id="chart1",
+                    chart_type=ChartType(chart.chart_type.value),
+                    category_field=category_ref,
+                    value_fields=value_refs,
+                    title=chart.title,
+                    source_node="scan1",
+                ),
+            )
+            plan = OperationPlan(
+                plan_id=self._plan_id(nodes),
+                query=decision.raw_query,
+                nodes=nodes,  # type: ignore[arg-type]
+            )
+            return plan, resolver.traces
+        except PlanningError as exc:
+            raise with_traces(exc, resolver.traces) from exc
+        except ValidationError as exc:
+            raise with_traces(validation_error(exc), resolver.traces) from exc
+
+    def _check_chart_fields(
+        self,
+        category: FieldRef,
+        values: tuple[FieldRef, ...],
+        schema: WorkbookSchema,
+        *,
+        node_id: str,
+    ) -> None:
+        """Check chart fields are schema-backed and value fields are numeric."""
+
+        for field in (category, *values):
+            column = schema.column_by_key(field.key)
+            if column is None:
+                raise planning_error(
+                    PlanRejectionReason.UNRESOLVED_FIELD,
+                    f"chart field {field.key!r} is not present in the workbook schema",
+                    node=node_id,
+                    field=field.key,
+                )
+            if column.sheet != field.sheet:
+                raise planning_error(
+                    PlanRejectionReason.UNRESOLVED_FIELD,
+                    f"chart field {field.key!r} declares sheet {field.sheet!r} "
+                    f"but the workbook has {column.sheet!r}",
+                    node=node_id,
+                    field=field.key,
+                )
+            if field.header and field.header != column.header_original:
+                raise planning_error(
+                    PlanRejectionReason.UNRESOLVED_FIELD,
+                    f"chart field {field.key!r} has header {field.header!r} "
+                    f"but the workbook has {column.header_original!r}",
+                    node=node_id,
+                    field=field.key,
+                )
+            column_type = getattr(column, "data_type")
+            if not comparable_column_type(column_type):
+                raise planning_error(
+                    PlanRejectionReason.INVALID_FIELD_TYPE,
+                    f"chart field {field.key!r} has unusable type "
+                    f"{getattr(column_type, 'value', column_type)}",
+                    node=node_id,
+                    field=field.key,
+                )
+        for field in values:
+            column = schema.column_by_key(field.key)
+            column_type = getattr(column, "data_type")
+            if column_type is not ColumnType.NUMERIC:
+                raise planning_error(
+                    PlanRejectionReason.INVALID_FIELD_TYPE,
+                    f"chart value field {field.key!r} must be numeric, got "
+                    f"{getattr(column_type, 'value', column_type)}",
+                    node=node_id,
+                    field=field.key,
+                )
 
     def _build_join_plan(
         self,

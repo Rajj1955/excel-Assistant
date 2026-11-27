@@ -376,6 +376,23 @@ class JoinKind(StrEnum):
     LEFT = "left"
 
 
+class ChartKind(StrEnum):
+    """Chart types the NLU layer can recognise.
+
+    Phase 3A deliberately executes only BAR, COLUMN and LINE. The unsupported
+    members exist here so that a request for one is recognised and rejected
+    explicitly instead of being silently mapped to a supported chart.
+    """
+
+    BAR = "bar"
+    COLUMN = "column"
+    LINE = "line"
+    PIE = "pie"
+    SCATTER = "scatter"
+    AREA = "area"
+    DOUGHNUT = "doughnut"
+
+
 class JoinProjectionSpec(BaseModel):
     """One explicitly projected field and its output alias.
 
@@ -417,6 +434,23 @@ class JoinSpec(BaseModel):
         if len(aliases) != len(set(aliases)):
             raise ValueError("join projection aliases must be unique case-insensitively")
         return self
+
+
+class ChartSpec(BaseModel):
+    """Structured static-chart evidence for the planner.
+
+    Every field reference stays an unresolved :class:`DetectedEntity`; only the
+    workbook-aware planner binds it to a physical column. A missing or unsafe
+    parameter is withheld and reported in ``warnings`` rather than guessed.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    chart_type: ChartKind | None = None
+    category_field: DetectedEntity | None = None
+    value_fields: tuple[DetectedEntity, ...] = ()
+    title: str | None = Field(default=None, min_length=1, max_length=120)
+    warnings: tuple[str, ...] = ()
 
 
 class CandidateMatch(BaseModel):
@@ -499,6 +533,7 @@ class NLUResult(BaseModel):
     modifiers: ModifierSpec = Field(default_factory=ModifierSpec)
     lookup: LookupSpec | None = None
     join: JoinSpec | None = None
+    chart: ChartSpec | None = None
     resolutions: tuple[ResolvedEntity, ...] = ()
     traces: tuple[ResolutionTrace, ...] = ()
     layer: NLULayer = NLULayer.RULES

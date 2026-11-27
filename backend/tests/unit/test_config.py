@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 from pydantic import ValidationError
 
-from excel_assistant.config import ConfidenceConfig, PhaseConfig, load_config
+from excel_assistant.config import ConfidenceConfig, PhaseConfig, WriteConfig, load_config
 from excel_assistant.enums import WritePolicy
 from excel_assistant.errors import ConfigurationError
 
@@ -67,6 +67,29 @@ def test_phase_bounds() -> None:
         PhaseConfig(current_phase=0)
     with pytest.raises(ValidationError):
         PhaseConfig(current_phase=5)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"chart_sheet_name": "Assistant Results"},
+        {"chart_sheet_name": "assistant results"},
+        {"chart_sheet_name": "Assistant Table"},
+        {"chart_sheet_name": "ASSISTANT TABLE"},
+    ],
+)
+def test_chart_sheet_name_must_differ_from_other_helpers(overrides: dict[str, str]) -> None:
+    with pytest.raises(ValidationError, match="must differ"):
+        WriteConfig(**overrides)
+
+
+def test_distinct_helper_sheet_names_are_accepted() -> None:
+    write = WriteConfig(
+        results_sheet_name="Results",
+        table_sheet_name="Table",
+        chart_sheet_name="Charts",
+    )
+    assert write.chart_sheet_name == "Charts"
 
 
 def test_aliases_are_present() -> None:

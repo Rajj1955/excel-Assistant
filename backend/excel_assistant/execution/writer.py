@@ -1,8 +1,10 @@
 """Safe workbook writing for Step 7 executions.
 
 This module is the only Step 7 component that mutates workbook files. It never
-reads natural language and never accepts a raw plan. All writes are driven by
-already generated :class:`FormulaSpec` values and immutable audit records.
+reads natural language and never accepts a raw plan. Writes are driven by
+already generated :class:`FormulaSpec` or :class:`ChartData` values and immutable
+audit records. Static chart data and its helper worksheet are materialised here
+and nowhere else.
 
 The default policy copies the source workbook to ``<name>_assistant.xlsx``.
 In-place policies require an explicit caller choice, create a timestamped
@@ -24,6 +26,7 @@ from zipfile import BadZipFile
 from xml.etree.ElementTree import ParseError
 
 from openpyxl import load_workbook
+from openpyxl.chart import BarChart, LineChart, Reference
 from openpyxl.utils.exceptions import InvalidFileException
 from openpyxl.workbook.properties import CalcProperties
 from openpyxl.workbook.workbook import Workbook
@@ -44,10 +47,12 @@ from excel_assistant.errors import (
 from excel_assistant.planning.a1 import parse_a1_cell
 from excel_assistant.schemas.execution import (
     AuditEntry,
+    ChartData,
     FormulaSpec,
     IndependentValue,
     TableResult,
 )
+from excel_assistant.schemas.plan import ChartType
 from excel_assistant.workbook.source import open_workbook_source
 
 _CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
@@ -77,6 +82,7 @@ class WriteOutcome:
     backup_path: Path | None
     formula_written: bool
     table_written: bool
+    chart_written: bool
     warnings: tuple[str, ...]
 
 
@@ -113,6 +119,7 @@ def write_execution_result(
     formula: FormulaSpec | None = None,
     value: IndependentValue | None = None,
     table: TableResult | None = None,
+    chart: ChartData | None = None,
     output_path: str | Path | None = None,
     expected_workbook_hash: str | None = None,
     expected_workbook_id: str | None = None,
@@ -168,6 +175,7 @@ def write_execution_result(
         _probe_writable(resolved_source)
 
     workbook = _load_writable_workbook(resolved_source, is_macro_enabled)
+    _check_chart_sheet_name(workbook, chart, config)
     warnings: set[str] = set()
     temp_path: Path | None = None
     backup_path: Path | None = None
@@ -184,6 +192,7 @@ def write_execution_result(
             warnings=warnings,
         )
         table_written = _write_table(workbook, table, config, warnings)
+        chart_written = _write_chart(workbook, chart, config, warnings)
 
         destination.parent.mkdir(parents=True, exist_ok=True)
         temp_path = _make_temp_path(destination)
@@ -227,6 +236,7 @@ def write_execution_result(
             backup_path=backup_path,
             formula_written=formula_written,
             table_written=table_written,
+            chart_written=chart_written,
             warnings=combined,
         )
     finally:
@@ -424,6 +434,124 @@ def _write_table(
     for row_index, row in enumerate(table.rows, start=2):
         for column, item in enumerate(row, start=1):
             _write_scalar(worksheet.cell(row=row_index, column=column), item, warnings)
+    return True
+
+
+def _check_chart_sheet_name(
+    workbook: Workbook,
+    chart: ChartData | None,
+    config: AppConfig,
+) -> None:
+    """Reject unsafe chart helper-sheet names before any workbook mutation.
+
+    The configured chart sheet must not reuse the results or table helper
+    sheet, and it must not collide with an existing source worksheet that is
+    not a previously generated chart helper. A prior helper is recognised by
+    its exact header row; anything else is refused without deletion.
+    """
+
+    if chart is None:
+        return
+    name = config.write.chart_sheet_name
+    reserved = {
+        config.write.results_sheet_name.strip().casefold(),
+        config.write.table_sheet_name.strip().casefold(),
+    }
+    if name.strip().casefold() in reserved:
+        raise ConfigurationError(
+            "write.chart_sheet_name must differ from the results and table sheet names",
+            details={
+                "chart_sheet_name": name,
+                "results_sheet_name": config.write.results_sheet_name,
+                "table_sheet_name": config.write.table_sheet_name,
+            },
+        )
+
+    expected = (chart.category_header, *chart.value_headers)
+    for existing_name in workbook.sheetnames:
+        if existing_name.strip().casefold() != name.strip().casefold():
+            continue
+        existing = workbook[existing_name]
+        actual = tuple(
+            existing.cell(row=1, column=index).value
+            for index in range(1, len(expected) + 1)
+        )
+        if actual != expected:
+            raise ConfigurationError(
+                f"chart helper sheet name {name!r} collides with an existing worksheet",
+                details={
+                    "chart_sheet_name": name,
+                    "existing_sheet": existing_name,
+                    "expected_header": list(expected),
+                    "actual_header": list(actual),
+                },
+            )
+        return
+
+
+def _write_chart(
+    workbook: Workbook,
+    chart: ChartData | None,
+    config: AppConfig,
+    warnings: set[str],
+) -> bool:
+    """Materialise chart data and one chart object in a deterministic helper sheet."""
+
+    if chart is None:
+        return False
+    name = config.write.chart_sheet_name
+    if not name:
+        raise ExecutionError("write.chart_sheet_name must not be empty")
+    matching = next(
+        (
+            item
+            for item in workbook.sheetnames
+            if item.strip().casefold() == name.strip().casefold()
+        ),
+        None,
+    )
+    if matching is not None:
+        del workbook[matching]
+        warnings.add("chart-sheet-replaced")
+    worksheet = workbook.create_sheet(name)
+
+    headers = (chart.category_header, *chart.value_headers)
+    for column, header in enumerate(headers, start=1):
+        _write_text(worksheet.cell(row=1, column=column), header, warnings)
+    for row_index, category in enumerate(chart.categories, start=2):
+        _write_scalar(worksheet.cell(row=row_index, column=1), category, warnings)
+        for column, series in enumerate(chart.series, start=2):
+            _write_scalar(
+                worksheet.cell(row=row_index, column=column),
+                series.values[row_index - 2],
+                warnings,
+            )
+
+    last_row = len(chart.categories) + 1
+    last_column = len(chart.value_headers) + 1
+    data = Reference(
+        worksheet,
+        min_col=2,
+        max_col=last_column,
+        min_row=1,
+        max_row=last_row,
+    )
+    categories = Reference(worksheet, min_col=1, min_row=2, max_row=last_row)
+    if chart.chart_type is ChartType.LINE:
+        chart_object: BarChart | LineChart = LineChart()
+    else:
+        bar = BarChart()
+        bar.type = "col" if chart.chart_type is ChartType.COLUMN else "bar"
+        chart_object = bar
+    chart_object.add_data(data, titles_from_data=True)
+    chart_object.set_categories(categories)
+    chart_object.title = chart.title
+    chart_object.x_axis.title = chart.category_header
+    chart_object.y_axis.title = " / ".join(chart.value_headers)
+    anchor = parse_a1_cell(
+        config.write.chart_anchor_cell, node_id=chart.node_id
+    )
+    worksheet.add_chart(chart_object, anchor)
     return True
 
 

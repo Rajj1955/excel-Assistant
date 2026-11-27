@@ -34,6 +34,8 @@ from excel_assistant.formula.functions import FunctionRegistry
 from excel_assistant.formula.generator import generate_formula, lint_formula
 from excel_assistant.schemas.execution import (
     AuditEntry,
+    ChartArtifact,
+    ChartData,
     ExecutionResult,
     ExecutionStatus,
     FidelityReport,
@@ -51,7 +53,7 @@ from excel_assistant.schemas.planning import (
     require_validated_plan,
     validated_plan_from_outcome,
 )
-from excel_assistant.schemas.plan import canonical_digest
+from excel_assistant.schemas.plan import ChartNode, canonical_digest
 from excel_assistant.schemas.workbook import WorkbookSchema
 from excel_assistant.workbook.source import WorkbookSource, open_workbook_source
 
@@ -211,31 +213,49 @@ def execute_validated_plan_detailed(
         warnings = _merge(warnings, evaluation.warnings)
         table = _table_from_frame(evaluation.frame)
 
-        refs = dict(reference_values or {})
-        for node_id, node_value in evaluation.node_values.items():
-            refs.setdefault(node_id, _scalar_value(node_value))
+        is_chart_plan = any(
+            isinstance(node, ChartNode) for node in validated.plan.nodes
+        )
+        chart_data = evaluation.chart
+        if is_chart_plan and chart_data is None:  # pragma: no cover - guarded by validation
+            raise ExecutionError(
+                "a validated chart plan produced no chart data",
+                details={"plan_id": validated.plan_id},
+            )
 
-        formula = generate_formula(
-            validated,
-            schema,
-            config,
-            registry=registry,
-            reference_values=refs,
-        )
-        validation = build_validation_report(
-            formula,
-            evaluation.value,
-            config,
-            registry=registry,
-            expected_value=expected_value,
-        )
-        if validation is not None:
-            warnings = _merge(warnings, validation.notes)
-            if not validation.passed:
-                raise ExecutionError(
-                    "formula validation did not pass",
-                    details={"notes": list(validation.notes)},
-                )
+        formula = None
+        validation = None
+        if is_chart_plan:
+            # Static charts are written from independently evaluated cached
+            # values. They are not formula plans and never enter formula
+            # generation, linting or Excel recalculation validation.
+            pass
+        else:
+            refs = dict(reference_values or {})
+            for node_id, node_value in evaluation.node_values.items():
+                refs.setdefault(node_id, _scalar_value(node_value))
+
+            formula = generate_formula(
+                validated,
+                schema,
+                config,
+                registry=registry,
+                reference_values=refs,
+            )
+            validation = build_validation_report(
+                formula,
+                evaluation.value,
+                config,
+                registry=registry,
+                expected_value=expected_value,
+            )
+            if validation is not None:
+                warnings = _merge(warnings, validation.notes)
+                if not validation.passed:
+                    raise ExecutionError(
+                        "formula validation did not pass",
+                        details={"notes": list(validation.notes)},
+                    )
 
         audit = AuditEntry(
             query=validated.query,
@@ -257,21 +277,30 @@ def execute_validated_plan_detailed(
             formula=formula,
             value=evaluation.value,
             table=table,
+            chart=chart_data,
             output_path=output_path,
             expected_workbook_hash=source.sha256,
             expected_workbook_id=source.workbook_id,
         )
         warnings = _merge(warnings, written.warnings)
+        chart_artifact = (
+            _chart_artifact(chart_data, config) if chart_data is not None else None
+        )
 
         result = ExecutionResult(
             status=ExecutionStatus.OK,
             message=_success_message(
-                formula, evaluation.value, table, written.formula_written
+                formula,
+                evaluation.value,
+                table,
+                written.formula_written,
+                chart_artifact,
             ),
             formula=formula,
             formula_written=written.formula_written,
             value=evaluation.value,
             table=table,
+            chart=chart_artifact,
             output_path=str(written.output_path),
             write_policy=chosen,
             audit=audit,
@@ -492,16 +521,41 @@ def _table_from_frame(frame: Any | None) -> TableResult | None:
     )
 
 
+def _chart_artifact(
+    chart: ChartData,
+    config: AppConfig,
+) -> ChartArtifact:
+    """Describe the deterministic chart placement returned to callers."""
+
+    return ChartArtifact(
+        chart_type=chart.chart_type,
+        title=chart.title,
+        source_sheet=chart.source_sheet,
+        sheet_name=config.write.chart_sheet_name,
+        anchor_cell=config.write.chart_anchor_cell,
+        category_header=chart.category_header,
+        value_headers=chart.value_headers,
+        series_count=len(chart.series),
+        row_count=chart.row_count,
+    )
+
+
 def _success_message(
     formula: FormulaSpec | None,
     value: IndependentValue,
     table: TableResult | None,
     formula_written: bool,
+    chart: ChartArtifact | None = None,
 ) -> str:
     if value.error is not None:
         return f"Execution completed with independent error {value.error}"
     if value.is_nan:
         return "Execution completed with an undefined independent value"
+    if chart is not None:
+        return (
+            f"Static {chart.chart_type.value} chart written with "
+            f"{chart.row_count} data row(s) and {chart.series_count} series"
+        )
     if table is not None:
         return (
             f"Execution completed with {table.row_count} table row(s) "
