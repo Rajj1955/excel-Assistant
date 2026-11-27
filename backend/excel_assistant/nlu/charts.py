@@ -1,4 +1,4 @@
-"""Pure, rules-based evidence extraction for Phase 3A static charts.
+"""Pure, rules-based evidence extraction for Phase 3 static charts.
 
 This module never opens a workbook and never decides a physical column. It
 turns a chart request into unresolved :class:`~excel_assistant.schemas.nlu.ChartSpec`
@@ -47,14 +47,26 @@ _TYPE_PATTERNS: Final[tuple[tuple[ChartKind, re.Pattern[str]], ...]] = (
             re.IGNORECASE,
         ),
     ),
+    (
+        ChartKind.PIE,
+        re.compile(r"\bpie\s+(?:chart|graph|plot)\b", re.IGNORECASE),
+    ),
+    (
+        ChartKind.DOUGHNUT,
+        re.compile(r"\b(?:doughnut|donut)\s+(?:chart|graph|plot)\b", re.IGNORECASE),
+    ),
+    (
+        ChartKind.AREA,
+        re.compile(r"\barea\s+(?:chart|graph|plot)\b", re.IGNORECASE),
+    ),
 )
 _UNSUPPORTED_TYPE_PATTERNS: Final[
     tuple[tuple[ChartKind, re.Pattern[str]], ...]
 ] = (
-    (ChartKind.PIE, re.compile(r"\bpie\b", re.IGNORECASE)),
-    (ChartKind.DOUGHNUT, re.compile(r"\b(?:doughnut|donut)\b", re.IGNORECASE)),
     (ChartKind.SCATTER, re.compile(r"\b(?:scatter|bubble)\b", re.IGNORECASE)),
-    (ChartKind.AREA, re.compile(r"\barea\b", re.IGNORECASE)),
+)
+_AREA_CATEGORY_PREFIX_RE: Final[re.Pattern[str]] = re.compile(
+    r"\b(?:by|over|per|against|versus|vs)\s+$", re.IGNORECASE
 )
 
 _QUOTED_TITLE_RE: Final[re.Pattern[str]] = re.compile(
@@ -231,18 +243,24 @@ def _detect_chart_type(
         if pattern.search(normalized) is not None
     ]
     if unsupported:
-        names = ", ".join(kind.value for kind in unsupported)
         warnings.append(
-            f"unsupported-chart-type: {names} is not supported; only bar, "
-            "column and line charts are available in Phase 3A."
+            "unsupported-chart-type: scatter and bubble charts are not supported; "
+            "only bar, column, line, pie, doughnut and area charts are supported. "
+            "No chart was created or substituted."
         )
         return None
 
-    supported = [
-        kind
-        for kind, pattern in _TYPE_PATTERNS
-        if pattern.search(normalized) is not None
-    ]
+    supported: list[ChartKind] = []
+    for kind, pattern in _TYPE_PATTERNS:
+        if pattern.search(normalized) is None:
+            continue
+        if kind is ChartKind.AREA and any(
+            _AREA_CATEGORY_PREFIX_RE.search(normalized[: match.start()]) is not None
+            for match in pattern.finditer(normalized)
+        ):
+            # "revenue by area chart" uses "area" as a category, not as a type.
+            continue
+        supported.append(kind)
     distinct = list(dict.fromkeys(kind.value for kind in supported))
     if len(distinct) > 1:
         warnings.append(
@@ -254,7 +272,7 @@ def _detect_chart_type(
         return ChartKind(distinct[0])
     warnings.append(
         "missing-chart-type: the chart type must be stated explicitly as bar, "
-        "column or line; no type was inferred."
+        "column, line, pie, doughnut or area; no type was inferred."
     )
     return None
 

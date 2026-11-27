@@ -13,6 +13,8 @@ from excel_assistant.enums import (
 )
 from excel_assistant.schemas.execution import (
     AuditEntry,
+    ChartData,
+    ChartSeries,
     ExecutionResult,
     ExecutionStatus,
     FidelityFinding,
@@ -24,6 +26,7 @@ from excel_assistant.schemas.execution import (
     SourceIntegrityReport,
     TableResult,
 )
+from excel_assistant.schemas.plan import ChartType
 
 pytestmark = pytest.mark.unit
 
@@ -168,3 +171,62 @@ def test_audit_entry_defaults() -> None:
     )
     assert len(entry.run_id) == 32
     assert entry.timestamp.tzinfo is not None
+
+
+def _chart_data(
+    chart_type: ChartType,
+    *,
+    series_count: int = 1,
+) -> ChartData:
+    headers = tuple(f"value{index}" for index in range(series_count))
+    return ChartData(
+        node_id="chart1",
+        chart_type=chart_type,
+        title="Team pay",
+        source_sheet="Employees",
+        category_header="department",
+        categories=("IT", "HR"),
+        value_headers=headers,
+        series=tuple(
+            ChartSeries(name=header, values=(1.0, 2.0)) for header in headers
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    "chart_type",
+    [
+        ChartType.BAR,
+        ChartType.COLUMN,
+        ChartType.LINE,
+        ChartType.PIE,
+        ChartType.DOUGHNUT,
+        ChartType.AREA,
+    ],
+)
+def test_chart_data_accepts_phase_three_chart_types(chart_type: ChartType) -> None:
+    chart = _chart_data(chart_type)
+
+    assert chart.chart_type is chart_type
+    assert chart.row_count == 2
+    assert chart.model_dump(mode="json")["chart_type"] == chart_type.value
+
+
+@pytest.mark.parametrize("chart_type", [ChartType.PIE, ChartType.DOUGHNUT])
+def test_chart_data_rejects_multi_value_single_series_types(
+    chart_type: ChartType,
+) -> None:
+    with pytest.raises(ValidationError, match="exactly one value field"):
+        _chart_data(chart_type, series_count=2)
+
+
+def test_chart_data_accepts_multi_series_area() -> None:
+    chart = _chart_data(ChartType.AREA, series_count=2)
+
+    assert chart.value_headers == ("value0", "value1")
+    assert len(chart.series) == 2
+
+
+def test_chart_data_rejects_scatter_even_with_valid_shape() -> None:
+    with pytest.raises(ValidationError, match="Phase 3 supports only"):
+        _chart_data(ChartType.SCATTER)

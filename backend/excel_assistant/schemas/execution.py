@@ -212,6 +212,19 @@ class ChartSeries(BaseModel):
     values: tuple[float | None, ...]
 
 
+_PHASE_3_CHART_TYPES = frozenset(
+    {
+        ChartType.BAR,
+        ChartType.COLUMN,
+        ChartType.LINE,
+        ChartType.PIE,
+        ChartType.DOUGHNUT,
+        ChartType.AREA,
+    }
+)
+_SINGLE_VALUE_CHART_TYPES = frozenset({ChartType.PIE, ChartType.DOUGHNUT})
+
+
 class ChartData(BaseModel):
     """JSON-safe chart data evaluated independently from cached cell values."""
 
@@ -228,10 +241,18 @@ class ChartData(BaseModel):
 
     @model_validator(mode="after")
     def _check_series_shape(self) -> "ChartData":
-        if self.chart_type not in {ChartType.BAR, ChartType.COLUMN, ChartType.LINE}:
-            raise ValueError("Phase 3A supports only bar, column and line charts")
+        if self.chart_type not in _PHASE_3_CHART_TYPES:
+            raise ValueError(
+                "Phase 3 supports only bar, column, line, pie, doughnut and area charts"
+            )
         if len(self.value_headers) != len(self.series):
             raise ValueError("chart value headers and series must have equal length")
+        if self.chart_type in _SINGLE_VALUE_CHART_TYPES and (
+            len(self.value_headers) != 1 or len(self.series) != 1
+        ):
+            raise ValueError(
+                f"{self.chart_type.value} charts require exactly one value field"
+            )
         if any(len(item.values) != len(self.categories) for item in self.series):
             raise ValueError("every chart series must match the category count")
         return self

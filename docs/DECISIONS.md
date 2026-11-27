@@ -1193,7 +1193,10 @@ and null right projections. Approximate joins, outer join variants other than
 
 ## D-062 - Phase 3A charts are deterministic static artifacts
 
-**Status.** Accepted for Phase 3A; implementation pending approval.
+**Status.** Accepted; original Phase 3A scope is superseded by Phase 3B for
+chart-type support. The deterministic static-artifact decision remains in force.
+The decision text below records the original 3A decision; the addendum at the
+end records the current Phase 3B chart scope.
 
 **Context.** Chart requests have been recognised but rejected since Phase 1.
 openpyxl can create static chart objects, but those objects do not recalculate
@@ -1203,9 +1206,10 @@ and weaken the fidelity guarantees.
 
 **Decision.** `CREATE_CHART` is admitted only at configured phase 3 or later.
 Rules evidence carries `ChartSpec` (type, category, values, optional title) on
-`NLUResult.chart`. The planner emits exactly `Scan -> Chart`; validation admits
-only `BAR`, `COLUMN` and `LINE`, one category field and one or more distinct
-numeric value fields on the scan worksheet. The evaluator reads cached values
+`NLUResult.chart`. In the original 3A slice the planner emitted exactly
+`Scan -> Chart` and validation admitted only `BAR`, `COLUMN` and `LINE`, one
+category field and one or more distinct numeric value fields on the scan
+worksheet. The evaluator reads cached values
 in row order, represents blanks as `None`, and rejects Excel errors rather than
 coercing them. The safe writer alone creates a deterministic helper worksheet
 and one chart object at a configured anchor. Chart plans bypass formula
@@ -1215,11 +1219,18 @@ reports placement metadata matching the written workbook.
 **Reason.** Deterministic cached-value evaluation keeps offline behavior
 reproducible and preserves the no-invention rule. Keeping all workbook mutation
 inside the writer maintains the single mutation boundary. Limiting the first
-chart phase to three static types avoids half-supported combo, secondary-axis
+chart phase to three static types avoided half-supported combo, secondary-axis
 and chart-sheet contracts.
 
 **Consequence.** Phase 1/2 plans, protected hashes and plan-ID derivation are
 unchanged; pivots and native PivotTables remain blocked. Charts are frozen at
-execution time and do not follow later source edits. Pie/doughnut/scatter/area,
-combo charts, advanced themes and chart sheets remain rejected. Phase 3A is a
-separate commit from the pushed Phase 1/2 baseline.
+execution time and do not follow later source edits. Combo charts, advanced
+themes and chart sheets remain rejected. Phase 3A is a separate commit from the
+pushed Phase 1/2 baseline.
+
+**Phase 3B addendum.** `PIE`, `DOUGHNUT` and `AREA` are now supported under the
+same frozen cached-value, writer-only model: `PIE` and `DOUGHNUT` require one
+value field; `AREA` accepts multiple value fields. `SCATTER` and bubble requests
+remain unsupported and receive a clear clarification instead of a silent
+substitution. Helper-sheet replacement requires provenance, marker and header
+agreement so a genuine user worksheet is never deleted.

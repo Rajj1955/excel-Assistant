@@ -1,11 +1,15 @@
 # Checkpoint 3A — Deterministic static charts (Phase 3, part A)
 
-**Status.** Implementation complete; pending independent audit and explicit
-approval before staging or committing. No Phase 1/2 behavior is changed.
+**Status.** Historical checkpoint record. This document describes the original
+3A slice and is superseded by Phase 3B for current chart scope: `PIE`,
+`DOUGHNUT` and `AREA` are also supported, while `SCATTER` and bubble remain
+unsupported. No Phase 1/2 behavior is changed. All support and scope statements
+below describe historical Phase 3A behavior only.
 
-**Scope.** `BAR`, `COLUMN` and `LINE` charts only, from one category field and
-one or more numeric value fields on one scanned worksheet. An optional title is
-honoured; axis titles are derived deterministically from the resolved headers.
+**Scope.** `BAR`, `COLUMN` and `LINE` charts only in this checkpoint, from one
+category field and one or more numeric value fields on one scanned worksheet.
+An optional title is honoured; axis titles are derived deterministically from
+the resolved headers.
 Chart data and the helper worksheet are evaluated from cached workbook values
 only. Chart metadata is returned in `ExecutionResult`.
 
@@ -36,11 +40,12 @@ the response.
 
 ## 2. Natural-language evidence
 
-`schemas/nlu.py` adds first-class chart evidence authored by the rules layer:
+`schemas/nlu.py` adds first-class chart evidence authored by the rules layer.
+The support list below is historical Phase 3A scope only:
 
-* `ChartKind` — supported `bar`, `column`, `line`; recognised but unsupported
-  `pie`, `scatter`, `area`, `doughnut` (rejected explicitly, never silently
-  mapped to a supported type).
+* `ChartKind` — historical Phase 3A support was `bar`, `column`, `line`;
+  `pie`, `scatter`, `area` and `doughnut` were recognised but unsupported
+  (rejected explicitly, never silently mapped to a supported type).
 * `ChartSpec(chart_type, category, values, title)` — deterministic evidence,
   never semantic output.
 * `NLUResult.chart` — optional chart evidence.
@@ -79,7 +84,7 @@ Validation enforces:
 
 * exactly one `ChartNode`, terminal and sourced from the plan's leading scan;
 * no nodes other than the scan and the chart;
-* supported type in `{BAR, COLUMN, LINE}`;
+* supported in historical Phase 3A scope: `{BAR, COLUMN, LINE}`;
 * one category field, at least one value field, no duplicates, category not
   reused as a value;
 * all fields usable and belonging to the scanned sheet;
@@ -118,11 +123,11 @@ never evaluates formulas or invents zeros:
 `chart_anchor_cell` (default `E2`), both validated and overridable through
 `EXCEL_ASSISTANT_CHART_SHEET` / `EXCEL_ASSISTANT_CHART_ANCHOR`.
 
-`execution/writer.py` remains the only module that mutates workbooks. For a
-chart plan it creates or deterministically replaces the helper worksheet,
-writes headers plus cached values, and adds exactly one `BarChart` (`col` or
-`bar`) or `LineChart` at the configured anchor. If the helper sheet already
-exists it is replaced with the stable warning `chart-sheet-replaced`.
+`execution/writer.py` remains the only module that mutates workbooks. In the
+historical 3A slice it created or deterministically replaced the helper
+worksheet, wrote headers plus cached values, and added exactly one `BarChart`
+(`col` or `bar`) or `LineChart` at the configured anchor. If the helper sheet
+already existed it was replaced with the stable warning `chart-sheet-replaced`.
 
 Before any mutation, the writer rejects unsafe helper-sheet configurations:
 `chart_sheet_name` must differ case-insensitively from the results and table
@@ -150,6 +155,8 @@ written at phases 1–2.
 ---
 
 ## 7. Acceptance evidence
+
+The following criteria record the historical Phase 3A acceptance scope:
 
 | # | Criterion | Status | Evidence |
 |---|---|---|---|
@@ -186,7 +193,8 @@ written at phases 1–2.
 ## 9. Commit boundary
 
 The Phase 1/2 baseline is `2cefc5f0cdfed4ad4616f15c1210f634039a0000` and is
-already pushed to `origin/master`. Phase 3A is intentionally uncommitted and
-untracked by the remote until independent audit and explicit approval. It must
-be recorded as a separate commit; the baseline remains independently
-identifiable on GitHub.
+already pushed to `origin/master`. In the original 3A checkpoint, Phase 3A was
+intentionally uncommitted and untracked by the remote until independent audit
+and explicit approval, to be recorded as a separate commit; the baseline
+remains independently identifiable on GitHub. Current Phase 3B commit-readiness
+status is recorded in `docs/ARCHITECTURE.md`.

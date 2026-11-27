@@ -54,12 +54,14 @@ Findings are informational: they tell the user what may not survive, and the
 signatures, keep the original as the system of record and treat the generated
 `_assistant` copy as an analysis artefact.
 
-**Phase 3A chart note.** Static `BAR`, `COLUMN` and `LINE` charts requested at
-phase 3 or later are re-created from cached values in a deterministic helper
-worksheet. They are snapshots: later edits to the source workbook do not update
-them. Existing charts on original sheets are still subject to the load/save
-risk above; the helper sheet is intentionally replaced on each chart write and
-reports `chart-sheet-replaced`.
+**Phase 3 chart note.** Static `BAR`, `COLUMN`, `LINE`, `PIE`, `DOUGHNUT` and
+`AREA` charts requested at phase 3 or later are re-created from cached values in
+a deterministic helper worksheet. They are snapshots: later edits to the source
+workbook do not update them. Existing charts on original sheets are still
+subject to the load/save risk above. A prior helper is replaced only when its
+provenance property, in-sheet marker and header row identify it as generated,
+and the replacement reports `chart-sheet-replaced`; a genuine worksheet that
+happens to use the helper name is preserved and the write fails safely.
 
 ---
 
@@ -187,9 +189,9 @@ responses rather than degraded behaviour:
 
 * Native PivotTables, slicers, timelines and pivot refresh (Phase 4 emits
   static summary tables plus a `PivotRecipe`).
-* Chart creation before Phase 3, and chart types other than Phase 3A's
-  `BAR`/`COLUMN`/`LINE` (pie/doughnut/scatter/area, combo, secondary axes and
-  chart sheets remain unsupported).
+* Chart creation before Phase 3, unsupported chart types (`SCATTER` and bubble;
+  `PIE`, `DOUGHNUT` and `AREA` are supported under Phase 3 constraints), combo
+  charts, secondary axes and chart sheets.
 * Approximate and table-returning lookups remain unsupported.
 * Any LLM call, cloud service or network request.
 * Recalculation of the workbook by the backend.

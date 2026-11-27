@@ -80,8 +80,8 @@ _JOIN_PARAMETER_WARNING_PREFIXES: tuple[str, ...] = (
     "unsupported-join-evidence:",
 )
 
-# Phase 3A chart evidence is unresolved until a supported type, exactly one
-# category and at least one value field are present. A semantic prediction
+# Chart evidence is unresolved until a supported type, exactly one category
+# and at least one value field are present. A semantic prediction
 # supplies intent only; it can never author a chart spec.
 _CHART_PARAMETER_WARNING_PREFIXES: tuple[str, ...] = (
     "ambiguous-chart-evidence:",

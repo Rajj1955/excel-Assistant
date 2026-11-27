@@ -53,7 +53,7 @@ from excel_assistant.schemas.planning import (
     require_validated_plan,
     validated_plan_from_outcome,
 )
-from excel_assistant.schemas.plan import ChartNode, canonical_digest
+from excel_assistant.schemas.plan import ChartNode, ChartType, canonical_digest
 from excel_assistant.schemas.workbook import WorkbookSchema
 from excel_assistant.workbook.source import WorkbookSource, open_workbook_source
 
@@ -75,6 +75,21 @@ class ExecutionBundle:
     validation: ValidationReport | None
     fidelity: FidelityReport
     source_integrity: SourceIntegrityReport
+
+
+# The evaluator and writer now agree on the full supported Phase 3 chart
+# vocabulary. Keep a narrow execution-boundary guard for genuinely unsupported
+# types so no future writer fallback can silently substitute another chart.
+_WRITER_SUPPORTED_CHART_TYPES = frozenset(
+    {
+        ChartType.BAR,
+        ChartType.COLUMN,
+        ChartType.LINE,
+        ChartType.PIE,
+        ChartType.DOUGHNUT,
+        ChartType.AREA,
+    }
+)
 
 
 def _assert_plan_context_matches(
@@ -221,6 +236,18 @@ def execute_validated_plan_detailed(
             raise ExecutionError(
                 "a validated chart plan produced no chart data",
                 details={"plan_id": validated.plan_id},
+            )
+        if (
+            chart_data is not None
+            and chart_data.chart_type not in _WRITER_SUPPORTED_CHART_TYPES
+        ):
+            raise ExecutionError(
+                f"writer does not support {chart_data.chart_type.value} charts",
+                details={
+                    "chart_type": chart_data.chart_type.value,
+                    "node_id": chart_data.node_id,
+                    "plan_id": validated.plan_id,
+                },
             )
 
         formula = None

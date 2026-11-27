@@ -314,11 +314,14 @@ ConfidenceDecision (rules PROCEED only) + WorkbookSchema + AppConfig
   are preserved on both build-time and validation-time rejections. Architecture
   tests forbid execution/formula/workbook-writer imports, hidden file writes,
   formula-string literals and a private AST vocabulary inside `planning/`.
-* Phase 3A charts use the canonical `Scan -> Chart` shape. `ChartNode` is
-  admitted only when the configured phase is 3 or later; `PivotNode` remains
+* Phase 3 charts (3A and 3B) use the canonical `Scan -> Chart` shape. `ChartNode`
+  is admitted only when the configured phase is 3 or later; `PivotNode` remains
   blocked in every phase. Validation requires exactly one terminal chart node,
-  a supported type (`BAR`/`COLUMN`/`LINE`), one category field, distinct numeric
-  value fields, and all fields bound to the scan worksheet.
+  a supported type (`BAR`/`COLUMN`/`LINE`/`PIE`/`DOUGHNUT`/`AREA`), one category
+  field, distinct numeric value fields, and all fields bound to the scan
+  worksheet. `PIE` and `DOUGHNUT` require one value field; `AREA` accepts
+  multiple. `SCATTER` and bubble requests are withheld before planning and are
+  never substituted.
 * Formula generation, independent evaluation and safe writing are implemented in
   Step 7. Every public execution entry point calls `require_validated_plan()` or
   `validated_plan_from_outcome()`; raw `OperationPlan` objects, dictionaries and
@@ -358,15 +361,18 @@ status:
 * Evaluated table plans accept `SortNode`; a sort in a scalar formula plan is
   still rejected as an unsupported sequence. Formula criteria masks wrap leaf
   comparisons in `IFERROR(...,0)` so Excel error cells match the evaluator.
-* Phase 3A chart plans bypass formula generation and recalculation validation.
+* Phase 3 chart plans bypass formula generation and recalculation validation.
   `data["execution"]["chart"]` carries `ChartArtifact` metadata whose sheet name,
   anchor, row count and series count match the helper worksheet written by the
-  safe writer. Phase gating still returns `unsupported` from the orchestration
-  layer before any workbook is opened.
+  safe writer. The helper is replaced only when its provenance property, in-sheet
+  marker and header row all identify a generated chart helper; a genuine user
+  worksheet is preserved and the write fails safely. Phase gating still returns
+  `unsupported` from the orchestration layer before any workbook is opened.
 
 See [`CHECKPOINT_H.md`](CHECKPOINT_H.md) for the approved facade,
 [`STEP8_1_HARDENING.md`](STEP8_1_HARDENING.md) for the post-approval fixes, and
-[`CHECKPOINT_3A.md`](CHECKPOINT_3A.md) for the Phase 3A implementation map.
+[`CHECKPOINT_3A.md`](CHECKPOINT_3A.md) for the historical Phase 3A
+implementation map, superseded by Phase 3B for current chart scope.
 
 ## Contracts (Step 1, exercised by Steps 2-4)
 
@@ -401,4 +407,5 @@ See [`CHECKPOINT_H.md`](CHECKPOINT_H.md) for the approved facade,
 | G | Formula engine and write safety - Step 7, complete and approved |
 | H | End-to-end and performance - Step 8, complete and approved |
 | H.1 | Response contract and reliability hardening - Step 8.1, complete |
-| 3A | Deterministic static bar/column/line charts - implementation complete; pending audit and approval |
+| 3A | Deterministic static bar/column/line charts - historical implementation checkpoint; superseded by 3B |
+| 3B | Deterministic static bar/column/line/pie/doughnut/area charts - final audit complete; commit pending explicit approval |

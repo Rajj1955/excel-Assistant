@@ -26,7 +26,15 @@ from zipfile import BadZipFile
 from xml.etree.ElementTree import ParseError
 
 from openpyxl import load_workbook
-from openpyxl.chart import BarChart, LineChart, Reference
+from openpyxl.chart import (
+    AreaChart,
+    BarChart,
+    DoughnutChart,
+    LineChart,
+    PieChart,
+    Reference,
+)
+from openpyxl.packaging.custom import StringProperty
 from openpyxl.utils.exceptions import InvalidFileException
 from openpyxl.workbook.properties import CalcProperties
 from openpyxl.workbook.workbook import Workbook
@@ -70,6 +78,43 @@ _RESULTS_HEADERS = (
     "independent_value",
     "warnings",
     "workbook_hash",
+)
+
+# A generated chart helper is identified by workbook provenance plus an in-sheet
+# marker. Header equality alone is not sufficient: a real worksheet can share
+# the same first row and must never be deleted as a helper.
+_CHART_HELPER_PROPERTY = "excel_assistant_chart_helper"
+_CHART_HELPER_MARKER_CELL = "ZZ1"
+_CHART_HELPER_MARKER = "excel-assistant-chart-helper-v1"
+_WRITER_CHART_TYPES = frozenset(
+    {
+        ChartType.BAR,
+        ChartType.COLUMN,
+        ChartType.LINE,
+        ChartType.PIE,
+        ChartType.DOUGHNUT,
+        ChartType.AREA,
+    }
+)
+_SINGLE_SERIES_WRITER_TYPES = frozenset({ChartType.PIE, ChartType.DOUGHNUT})
+_CACHED_EXCEL_ERRORS = frozenset(
+    {
+        "#NULL!",
+        "#DIV/0!",
+        "#VALUE!",
+        "#REF!",
+        "#NAME?",
+        "#NUM!",
+        "#N/A",
+        "#GETTING_DATA",
+        "#SPILL!",
+        "#CALC!",
+        "#FIELD!",
+        "#BLOCKED!",
+        "#CONNECT!",
+        "#BUSY!",
+        "#UNKNOWN!",
+    }
 )
 
 
@@ -133,6 +178,8 @@ def write_execution_result(
     immediately before replacement to reject stale or TOCTOU writes.
     """
 
+    if chart is not None:
+        _check_writer_chart(chart)
     with open_workbook_source(source_path) as source:
         resolved_source = source.path
         is_macro_enabled = source.is_macro_enabled
@@ -437,6 +484,50 @@ def _write_table(
     return True
 
 
+def _chart_helper_provenance(sheet_name: str) -> str:
+    """Stable workbook-property value identifying one generated helper sheet."""
+
+    return f"v1|{sheet_name.strip().casefold()}"
+
+
+def _custom_property(workbook: Workbook, name: str) -> Any | None:
+    return next(
+        (item for item in workbook.custom_doc_props.props if item.name == name),
+        None,
+    )
+
+
+def _is_generated_chart_helper(
+    workbook: Workbook,
+    existing_name: str,
+    expected_header: tuple[str, ...],
+) -> bool:
+    """Require provenance, in-sheet marker and header agreement before deletion."""
+
+    provenance = _custom_property(workbook, _CHART_HELPER_PROPERTY)
+    if provenance is None or provenance.value != _chart_helper_provenance(existing_name):
+        return False
+    existing = workbook[existing_name]
+    if existing[_CHART_HELPER_MARKER_CELL].value != _CHART_HELPER_MARKER:
+        return False
+    actual = tuple(
+        existing.cell(row=1, column=index).value
+        for index in range(1, len(expected_header) + 1)
+    )
+    return actual == expected_header
+
+
+def _set_chart_helper_provenance(workbook: Workbook, sheet_name: str) -> None:
+    value = _chart_helper_provenance(sheet_name)
+    provenance = _custom_property(workbook, _CHART_HELPER_PROPERTY)
+    if provenance is None:
+        workbook.custom_doc_props.append(
+            StringProperty(name=_CHART_HELPER_PROPERTY, value=value)
+        )
+    else:
+        provenance.value = value
+
+
 def _check_chart_sheet_name(
     workbook: Workbook,
     chart: ChartData | None,
@@ -445,9 +536,10 @@ def _check_chart_sheet_name(
     """Reject unsafe chart helper-sheet names before any workbook mutation.
 
     The configured chart sheet must not reuse the results or table helper
-    sheet, and it must not collide with an existing source worksheet that is
-    not a previously generated chart helper. A prior helper is recognised by
-    its exact header row; anything else is refused without deletion.
+    sheet. An existing worksheet with that name is replaceable only when it is
+    proven to be a generated chart helper: workbook provenance, the in-sheet
+    marker and the exact header row must all agree. A genuine worksheet is
+    refused without deletion even if its header matches the helper header.
     """
 
     if chart is None:
@@ -476,7 +568,7 @@ def _check_chart_sheet_name(
             existing.cell(row=1, column=index).value
             for index in range(1, len(expected) + 1)
         )
-        if actual != expected:
+        if not _is_generated_chart_helper(workbook, existing_name, expected):
             raise ConfigurationError(
                 f"chart helper sheet name {name!r} collides with an existing worksheet",
                 details={
@@ -484,9 +576,93 @@ def _check_chart_sheet_name(
                     "existing_sheet": existing_name,
                     "expected_header": list(expected),
                     "actual_header": list(actual),
+                    "generated_helper": False,
                 },
             )
         return
+
+
+def _check_writer_chart(chart: ChartData) -> None:
+    """Enforce writer-side chart vocabulary and series shape independently."""
+
+    if chart.chart_type not in _WRITER_CHART_TYPES:
+        raise ExecutionError(
+            f"writer does not support {chart.chart_type.value} charts",
+            details={"chart_type": chart.chart_type.value, "node_id": chart.node_id},
+        )
+    if not chart.series:
+        raise ExecutionError(
+            "chart has no value series to write",
+            details={"node_id": chart.node_id},
+        )
+    if len(chart.series) != len(chart.value_headers):
+        raise ExecutionError(
+            "chart value headers and series must have equal length",
+            details={
+                "node_id": chart.node_id,
+                "value_headers": len(chart.value_headers),
+                "series": len(chart.series),
+            },
+        )
+    for category in chart.categories:
+        if (
+            isinstance(category, str)
+            and category.strip().upper() in _CACHED_EXCEL_ERRORS
+        ):
+            raise ExecutionError(
+                f"chart category contains a cached Excel error: {category}",
+                details={"node_id": chart.node_id, "category": category},
+            )
+    for series in chart.series:
+        for value in series.values:
+            if (
+                isinstance(value, str)
+                and value.strip().upper() in _CACHED_EXCEL_ERRORS
+            ):
+                raise ExecutionError(
+                    f"chart value contains a cached Excel error: {value}",
+                    details={
+                        "node_id": chart.node_id,
+                        "series": series.name,
+                        "value": value,
+                    },
+                )
+    if (
+        chart.chart_type in _SINGLE_SERIES_WRITER_TYPES
+        and len(chart.series) != 1
+    ):
+        raise ExecutionError(
+            f"{chart.chart_type.value} charts require exactly one value series",
+            details={
+                "node_id": chart.node_id,
+                "chart_type": chart.chart_type.value,
+                "series": len(chart.series),
+            },
+        )
+
+
+def _make_chart_object(chart: ChartData, data: Reference, categories: Reference) -> Any:
+    """Create the actual Excel chart class for one evaluated chart payload."""
+
+    if chart.chart_type is ChartType.LINE:
+        chart_object: Any = LineChart()
+    elif chart.chart_type is ChartType.PIE:
+        chart_object = PieChart()
+    elif chart.chart_type is ChartType.DOUGHNUT:
+        chart_object = DoughnutChart()
+    elif chart.chart_type is ChartType.AREA:
+        chart_object = AreaChart()
+    else:
+        bar = BarChart()
+        bar.type = "col" if chart.chart_type is ChartType.COLUMN else "bar"
+        chart_object = bar
+    chart_object.add_data(data, titles_from_data=True)
+    chart_object.set_categories(categories)
+    chart_object.title = chart.title
+    if chart.chart_type not in _SINGLE_SERIES_WRITER_TYPES:
+        chart_object.x_axis.title = chart.category_header
+        chart_object.y_axis.title = " / ".join(chart.value_headers)
+    return chart_object
 
 
 def _write_chart(
@@ -495,10 +671,11 @@ def _write_chart(
     config: AppConfig,
     warnings: set[str],
 ) -> bool:
-    """Materialise chart data and one chart object in a deterministic helper sheet."""
+    """Materialise chart data and one real chart object in a helper sheet."""
 
     if chart is None:
         return False
+    _check_writer_chart(chart)
     name = config.write.chart_sheet_name
     if not name:
         raise ExecutionError("write.chart_sheet_name must not be empty")
@@ -518,6 +695,8 @@ def _write_chart(
     headers = (chart.category_header, *chart.value_headers)
     for column, header in enumerate(headers, start=1):
         _write_text(worksheet.cell(row=1, column=column), header, warnings)
+    _write_text(worksheet[_CHART_HELPER_MARKER_CELL], _CHART_HELPER_MARKER, warnings)
+    _set_chart_helper_provenance(workbook, name)
     for row_index, category in enumerate(chart.categories, start=2):
         _write_scalar(worksheet.cell(row=row_index, column=1), category, warnings)
         for column, series in enumerate(chart.series, start=2):
@@ -537,17 +716,7 @@ def _write_chart(
         max_row=last_row,
     )
     categories = Reference(worksheet, min_col=1, min_row=2, max_row=last_row)
-    if chart.chart_type is ChartType.LINE:
-        chart_object: BarChart | LineChart = LineChart()
-    else:
-        bar = BarChart()
-        bar.type = "col" if chart.chart_type is ChartType.COLUMN else "bar"
-        chart_object = bar
-    chart_object.add_data(data, titles_from_data=True)
-    chart_object.set_categories(categories)
-    chart_object.title = chart.title
-    chart_object.x_axis.title = chart.category_header
-    chart_object.y_axis.title = " / ".join(chart.value_headers)
+    chart_object = _make_chart_object(chart, data, categories)
     anchor = parse_a1_cell(
         config.write.chart_anchor_cell, node_id=chart.node_id
     )

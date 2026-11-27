@@ -58,11 +58,21 @@ from excel_assistant.schemas.workbook import ColumnType, WorkbookSchema
 
 _SUPPORTED_SCHEMA_VERSIONS = frozenset({1})
 # Checkpoint 2 unlocks exact scalar lookups, Checkpoint B unlocks exact table
-# joins, and Phase 3A admits chart nodes only when the configured phase is 3 or
+# joins, and Phase 3 admits chart nodes only when the configured phase is 3 or
 # later. Native pivot nodes remain outside every supported phase.
 _UNSUPPORTED_NODE_KINDS = frozenset({NodeKind.PIVOT})
-_PHASE_3A_CHART_TYPES = frozenset(
-    {ChartType.BAR, ChartType.COLUMN, ChartType.LINE}
+_PHASE_3_CHART_TYPES = frozenset(
+    {
+        ChartType.BAR,
+        ChartType.COLUMN,
+        ChartType.LINE,
+        ChartType.PIE,
+        ChartType.DOUGHNUT,
+        ChartType.AREA,
+    }
+)
+_SINGLE_VALUE_CHART_TYPES = frozenset(
+    {ChartType.PIE, ChartType.DOUGHNUT}
 )
 _ORDERED_OPERATORS = frozenset(
     {
@@ -327,7 +337,7 @@ def _check_lookup_literal(
 
 
 def _check_chart_shape(nodes: Sequence[BaseModel]) -> None:
-    """Require the exact Phase 3A ``Scan -> Chart`` terminal shape."""
+    """Require the exact Phase 3 ``Scan -> Chart`` terminal shape."""
 
     charts = [node for node in nodes if isinstance(node, ChartNode)]
     if not charts:
@@ -373,15 +383,15 @@ def _check_chart_node(
     *,
     scan_sheet: str,
 ) -> None:
-    """Validate one Phase 3A chart node without repairing its payload."""
+    """Validate one Phase 3 chart node without repairing its payload."""
 
-    if node.chart_type not in _PHASE_3A_CHART_TYPES:
+    if node.chart_type not in _PHASE_3_CHART_TYPES:
         raise planning_error(
             PlanRejectionReason.INVALID_VALUE,
-            f"chart type {node.chart_type.value!r} is not supported in Phase 3A",
+            f"chart type {node.chart_type.value!r} is not supported in Phase 3",
             node=node.id,
             chart_type=node.chart_type.value,
-            supported=sorted(kind.value for kind in _PHASE_3A_CHART_TYPES),
+            supported=sorted(kind.value for kind in _PHASE_3_CHART_TYPES),
         )
     if node.category_field is None:
         raise planning_error(
@@ -394,6 +404,18 @@ def _check_chart_node(
             PlanRejectionReason.MISSING_PARAMETER,
             f"chart node {node.id!r} requires at least one value field",
             node=node.id,
+        )
+    if (
+        node.chart_type in _SINGLE_VALUE_CHART_TYPES
+        and len(node.value_fields) != 1
+    ):
+        raise planning_error(
+            PlanRejectionReason.INVALID_VALUE,
+            f"{node.chart_type.value} chart node {node.id!r} requires exactly "
+            f"one value field, got {len(node.value_fields)}",
+            node=node.id,
+            chart_type=node.chart_type.value,
+            value_field_count=len(node.value_fields),
         )
 
     keys = [field.key for field in node.value_fields]

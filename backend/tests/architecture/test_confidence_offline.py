@@ -210,7 +210,7 @@ print(json.dumps([
 def test_step5_does_not_modify_step4_interpretation_contracts() -> None:
     """Step 5 reads NLU results; it must not add fields to Step 3/4 schemas.
 
-    Phase 3A chart evidence is authored by Step 4, not by the confidence layer.
+    Chart evidence is authored by Step 4, not by the confidence layer.
     """
 
     from excel_assistant.schemas.nlu import ConfidenceReport, NLUResult

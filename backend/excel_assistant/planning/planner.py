@@ -109,7 +109,17 @@ _CHART_WARNING_PREFIXES: Final[tuple[str, ...]] = (
     "missing-chart-value:",
 )
 _SUPPORTED_CHART_TYPES: Final[frozenset[ChartKind]] = frozenset(
-    {ChartKind.BAR, ChartKind.COLUMN, ChartKind.LINE}
+    {
+        ChartKind.BAR,
+        ChartKind.COLUMN,
+        ChartKind.LINE,
+        ChartKind.PIE,
+        ChartKind.DOUGHNUT,
+        ChartKind.AREA,
+    }
+)
+_SINGLE_VALUE_CHART_TYPES: Final[frozenset[ChartKind]] = frozenset(
+    {ChartKind.PIE, ChartKind.DOUGHNUT}
 )
 _BLOCKING_PREFIXES: Final[tuple[str, ...]] = (
     "unresolved-filter-field:",
@@ -175,7 +185,7 @@ def _join_rejection_reason(warning: str) -> PlanRejectionReason:
 
 
 def _chart_rejection_reason(warning: str) -> PlanRejectionReason:
-    """Map Phase 3A chart evidence to a precise plan rejection reason."""
+    """Map Phase 3 chart evidence to a precise plan rejection reason."""
 
     if warning.startswith("ambiguous-chart-evidence:"):
         return PlanRejectionReason.AMBIGUOUS_FIELD
@@ -679,7 +689,7 @@ class OperationPlanner:
         decision: ConfidenceDecision,
         schema: WorkbookSchema,
     ) -> tuple[OperationPlan, tuple[ResolutionTrace, ...]]:
-        """Build the deterministic Phase 3A ``Scan -> Chart`` AST."""
+        """Build the deterministic Phase 3 ``Scan -> Chart`` AST."""
 
         result = decision.result
         chart = result.chart
@@ -703,9 +713,20 @@ class OperationPlanner:
         ):
             raise planning_error(
                 PlanRejectionReason.INVALID_VALUE,
-                "only explicit bar, column and line charts are supported",
+                "only explicit bar, column, line, pie, doughnut and area "
+                "charts are supported",
                 parameter="chart_type",
                 value=None if chart.chart_type is None else chart.chart_type.value,
+            )
+        if (
+            chart.chart_type in _SINGLE_VALUE_CHART_TYPES
+            and len(chart.value_fields) != 1
+        ):
+            raise planning_error(
+                PlanRejectionReason.INVALID_VALUE,
+                f"{chart.chart_type.value} charts require exactly one value field",
+                parameter="value_fields",
+                value=len(chart.value_fields),
             )
         if chart.category_field is None:
             raise planning_error(
@@ -722,7 +743,7 @@ class OperationPlanner:
         if result.conditions or result.condition_group is not None:
             raise planning_error(
                 PlanRejectionReason.INVALID_PLAN,
-                "Phase 3A chart plans cannot include filter conditions",
+                "Chart plans cannot include filter conditions",
                 intent=result.intent.value,
             )
         if (
@@ -733,8 +754,8 @@ class OperationPlanner:
         ):
             raise planning_error(
                 PlanRejectionReason.INVALID_PLAN,
-                "Phase 3A chart plans cannot combine sorting, aggregation, "
-                "lookup or join operations",
+                "Chart plans cannot combine sorting, aggregation, lookup or "
+                "join operations",
                 intent=result.intent.value,
             )
 

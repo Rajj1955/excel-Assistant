@@ -49,6 +49,44 @@ def _reason(error: PlanningError) -> PlanRejectionReason:
     return PlanRejectionReason(str(error.details["reason"]))
 
 
+def _multi_numeric_schema():
+    return make_schema(
+        (
+            make_column("A", "salary", ColumnType.NUMERIC, index=0),
+            make_column("B", "bonus", ColumnType.NUMERIC, index=1),
+            make_column("C", "department", ColumnType.TEXT, index=2),
+        )
+    )
+
+
+def _manual_chart_plan(
+    chart_type: ChartType,
+    value_fields: tuple[tuple[str, str], ...],
+    *,
+    field_sheet: str = "Employees",
+) -> OperationPlan:
+    nodes = (
+        ScanNode(id="scan1", sheet="Employees"),
+        ChartNode(
+            id="chart1",
+            chart_type=chart_type,
+            category_field=FieldRef(
+                key="Employees!C", sheet="Employees", header="department"
+            ),
+            value_fields=tuple(
+                FieldRef(
+                    key=f"{field_sheet}!{letter}",
+                    sheet=field_sheet,
+                    header=header,
+                )
+                for letter, header in value_fields
+            ),
+            source_node="scan1",
+        ),
+    )
+    return OperationPlan.from_nodes(nodes, query="manual chart plan")
+
+
 def test_complete_chart_evidence_is_parameter_sufficient() -> None:
     assert _params_sufficient(make_chart_result()) is True
 
@@ -106,16 +144,68 @@ def test_chart_builder_accepts_supported_chart_types(config: AppConfig) -> None:
         (ChartKind.BAR, ChartType.BAR),
         (ChartKind.COLUMN, ChartType.COLUMN),
         (ChartKind.LINE, ChartType.LINE),
+        (ChartKind.PIE, ChartType.PIE),
+        (ChartKind.DOUGHNUT, ChartType.DOUGHNUT),
+        (ChartKind.AREA, ChartType.AREA),
     ):
         plan, _ = _build(make_chart_result(chart_type=kind), config)
         chart = plan.nodes[-1]
         assert isinstance(chart, ChartNode)
         assert chart.chart_type is expected
+        assert len(plan.nodes) == 2
+        assert plan.nodes[0].id == chart.source_node
+
+
+@pytest.mark.parametrize("kind", [ChartKind.PIE, ChartKind.DOUGHNUT])
+def test_chart_builder_rejects_multi_value_single_series_charts(
+    config: AppConfig, kind: ChartKind
+) -> None:
+    result = make_chart_result(chart_type=kind, values=("salary", "bonus"))
+
+    with pytest.raises(PlanningError) as exc:
+        _build(result, config, _multi_numeric_schema())
+
+    assert _reason(exc.value) is PlanRejectionReason.INVALID_VALUE
+
+
+def test_chart_builder_accepts_multi_series_area(config: AppConfig) -> None:
+    result = make_chart_result(
+        chart_type=ChartKind.AREA, values=("salary", "bonus")
+    )
+
+    plan, _ = _build(result, config, _multi_numeric_schema())
+    chart = plan.nodes[-1]
+
+    assert isinstance(chart, ChartNode)
+    assert chart.chart_type is ChartType.AREA
+    assert [field.key for field in chart.value_fields] == [
+        "Employees!A",
+        "Employees!B",
+    ]
 
 
 def test_chart_builder_rejects_unsupported_chart_type(config: AppConfig) -> None:
     with pytest.raises(PlanningError) as exc:
-        _build(make_chart_result(chart_type=ChartKind.PIE), config)
+        _build(make_chart_result(chart_type=ChartKind.SCATTER), config)
+
+    assert _reason(exc.value) is PlanRejectionReason.INVALID_VALUE
+
+
+@pytest.mark.parametrize(
+    "warning",
+    [
+        (
+            "unsupported-chart-type: scatter and bubble charts are not supported; "
+            "only bar, column, line, pie, doughnut and area charts are supported. "
+            "No chart was created or substituted."
+        ),
+    ],
+)
+def test_chart_builder_rejects_unsupported_chart_evidence(
+    config: AppConfig, warning: str
+) -> None:
+    with pytest.raises(PlanningError) as exc:
+        _build(make_chart_result(warnings=(warning,)), config)
 
     assert _reason(exc.value) is PlanRejectionReason.INVALID_VALUE
 
@@ -189,26 +279,84 @@ def test_validation_phase_gates_chart_before_phase_three(config: AppConfig) -> N
     assert exc.value.details["required_phase"] == 3
 
 
+@pytest.mark.parametrize(
+    ("kind", "expected"),
+    [
+        (ChartKind.PIE, ChartType.PIE),
+        (ChartKind.DOUGHNUT, ChartType.DOUGHNUT),
+        (ChartKind.AREA, ChartType.AREA),
+    ],
+)
+def test_validation_accepts_new_chart_types_at_phase_three(
+    config: AppConfig, kind: ChartKind, expected: ChartType
+) -> None:
+    plan, _ = _build(make_chart_result(chart_type=kind), config)
+
+    validated = validate_plan(plan, config_with_phase(config, 3), make_schema())
+
+    assert validated.plan is plan
+    chart = plan.nodes[-1]
+    assert isinstance(chart, ChartNode)
+    assert chart.chart_type is expected
+
+
+def test_validation_accepts_multi_series_area(config: AppConfig) -> None:
+    schema = _multi_numeric_schema()
+    plan, _ = _build(
+        make_chart_result(chart_type=ChartKind.AREA, values=("salary", "bonus")),
+        config,
+        schema,
+    )
+
+    validated = validate_plan(plan, config_with_phase(config, 3), schema)
+
+    assert validated.plan is plan
+
+
+@pytest.mark.parametrize("chart_type", [ChartType.PIE, ChartType.DOUGHNUT])
+def test_validation_rejects_multi_value_single_series_charts(
+    config: AppConfig, chart_type: ChartType
+) -> None:
+    plan = _manual_chart_plan(chart_type, (("A", "salary"), ("B", "bonus")))
+
+    with pytest.raises(PlanningError) as exc:
+        validate_plan(
+            plan, config_with_phase(config, 3), _multi_numeric_schema()
+        )
+
+    assert _reason(exc.value) is PlanRejectionReason.INVALID_VALUE
+
+
+@pytest.mark.parametrize(
+    ("kind", "phase"),
+    [
+        (ChartKind.PIE, 1),
+        (ChartKind.PIE, 2),
+        (ChartKind.DOUGHNUT, 1),
+        (ChartKind.DOUGHNUT, 2),
+        (ChartKind.AREA, 1),
+        (ChartKind.AREA, 2),
+    ],
+)
+def test_validation_phase_gates_new_chart_types_before_phase_three(
+    config: AppConfig, kind: ChartKind, phase: int
+) -> None:
+    plan, _ = _build(make_chart_result(chart_type=kind), config)
+
+    with pytest.raises(PlanningError) as exc:
+        validate_plan(plan, config_with_phase(config, phase), make_schema())
+
+    assert _reason(exc.value) is PlanRejectionReason.PHASE_GATED
+    assert exc.value.details["required_phase"] == 3
+
+
 def test_validation_rejects_unsupported_chart_type_at_phase_three(
     config: AppConfig,
 ) -> None:
-    schema = make_schema()
-    nodes = (
-        ScanNode(id="scan1", sheet="Employees"),
-        ChartNode(
-            id="chart1",
-            chart_type=ChartType.PIE,
-            category_field=FieldRef(key="Employees!C", sheet="Employees", header="department"),
-            value_fields=(
-                FieldRef(key="Employees!A", sheet="Employees", header="salary"),
-            ),
-            source_node="scan1",
-        ),
-    )
-    plan = OperationPlan.from_nodes(nodes, query="pie chart of salary by department")
+    plan = _manual_chart_plan(ChartType.SCATTER, (("A", "salary"),))
 
     with pytest.raises(PlanningError) as exc:
-        validate_plan(plan, config_with_phase(config, 3), schema)
+        validate_plan(plan, config_with_phase(config, 3), make_schema())
 
     assert _reason(exc.value) is PlanRejectionReason.INVALID_VALUE
 
@@ -222,6 +370,46 @@ def test_validation_rejects_chart_plan_with_extra_terminal(config: AppConfig) ->
 
     with pytest.raises(PlanningError) as exc:
         validate_plan(extended, config_with_phase(config, 3), make_schema())
+
+    assert _reason(exc.value) is PlanRejectionReason.INVALID_PLAN
+
+
+@pytest.mark.parametrize(
+    "kind", [ChartKind.PIE, ChartKind.DOUGHNUT, ChartKind.AREA]
+)
+def test_validation_rejects_extra_terminal_for_new_chart_types(
+    config: AppConfig, kind: ChartKind
+) -> None:
+    plan, _ = _build(make_chart_result(chart_type=kind), config)
+    extended_nodes = plan.nodes + (
+        EmitNode(id="emit1", kind=EmitKind.TABLE, source_node="chart1"),
+    )
+    extended = OperationPlan.from_nodes(extended_nodes, query=plan.query)
+
+    with pytest.raises(PlanningError) as exc:
+        validate_plan(extended, config_with_phase(config, 3), make_schema())
+
+    assert _reason(exc.value) is PlanRejectionReason.INVALID_PLAN
+
+
+def test_validation_rejects_cross_sheet_fields_for_new_chart_type(
+    config: AppConfig,
+) -> None:
+    schema = make_schema()
+    payroll = make_schema(
+        (
+            make_column("B", "bonus", ColumnType.NUMERIC, sheet="Payroll", index=1),
+        ),
+        sheet_name="Payroll",
+        workbook_id="other-book",
+    )
+    combined = schema.model_copy(update={"sheets": schema.sheets + payroll.sheets})
+    plan = _manual_chart_plan(
+        ChartType.AREA, (("B", "bonus"),), field_sheet="Payroll"
+    )
+
+    with pytest.raises(PlanningError) as exc:
+        validate_plan(plan, config_with_phase(config, 3), combined)
 
     assert _reason(exc.value) is PlanRejectionReason.INVALID_PLAN
 

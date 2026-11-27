@@ -67,7 +67,7 @@ def test_planner_and_execution_node_vocabulary_boundaries() -> None:
         }
     )
     phase_two_nodes = phase_one | {"LookupNode", "JoinNode"}
-    # Phase 3A deliberately admits ChartNode into the planner and independent
+    # Phase 3 deliberately admits ChartNode into the planner and independent
     # evaluator. PivotNode remains outside every supported phase.
     chart_nodes = phase_two_nodes | {"ChartNode"}
     formula_nodes = phase_one | {"LookupNode"}

@@ -379,9 +379,10 @@ class JoinKind(StrEnum):
 class ChartKind(StrEnum):
     """Chart types the NLU layer can recognise.
 
-    Phase 3A deliberately executes only BAR, COLUMN and LINE. The unsupported
-    members exist here so that a request for one is recognised and rejected
-    explicitly instead of being silently mapped to a supported chart.
+    Current Phase 3 supports BAR, COLUMN, LINE, PIE, DOUGHNUT and AREA. SCATTER
+    is retained so a request is recognised and rejected explicitly instead of
+    being silently mapped to a supported chart; bubble requests are rejected by
+    the parser in the same way.
     """
 
     BAR = "bar"
