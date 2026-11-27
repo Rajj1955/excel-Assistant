@@ -214,10 +214,70 @@ def test_multiple_sheets_are_ambiguous() -> None:
     )
 
     assert spec.sheet is None
+    assert spec.context_sheet is None
     assert any(
         warning.startswith("ambiguous-lookup-evidence: multiple worksheets")
         for warning in spec.warnings
     )
+
+
+def test_explicit_sheet_roles_are_distinct() -> None:
+    spec = evidence(
+        "vlookup salary for employee 101 by employee id on lookup source sheet "
+        "Payroll in context sheet Employees"
+    )
+
+    assert spec.sheet is not None
+    assert spec.sheet.value == "payroll"
+    assert spec.context_sheet is not None
+    assert spec.context_sheet.value == "employees"
+    assert spec.warnings == ()
+    assert spec.return_field is not None
+    assert spec.return_field.value == "salary"
+    assert spec.lookup_field is not None
+    assert spec.lookup_field.value == "employee id"
+
+
+def test_one_unlabelled_sheet_completes_an_explicit_source_role() -> None:
+    spec = evidence(
+        "vlookup salary for employee 101 by employee id in Employees using "
+        "lookup source sheet Payroll"
+    )
+
+    assert spec.sheet is not None
+    assert spec.sheet.value == "payroll"
+    assert spec.context_sheet is not None
+    assert spec.context_sheet.value == "employees"
+    assert spec.warnings == ()
+
+
+def test_multiple_sheets_for_one_role_are_ambiguous() -> None:
+    spec = evidence(
+        "vlookup salary for employee 101 by employee id on lookup source sheet "
+        "Payroll on lookup source sheet Benefits"
+    )
+
+    assert spec.sheet is None
+    assert any(
+        warning.startswith("ambiguous-lookup-evidence: multiple worksheets")
+        for warning in spec.warnings
+    )
+
+
+def test_role_aware_evidence_survives_json_round_trip() -> None:
+    result = interpret_query(
+        "xlookup salary by employee id for 101 on lookup source sheet Payroll "
+        "in context sheet Employees"
+    ).result
+
+    restored = NLUResult.model_validate(result.model_dump(mode="json"))
+
+    assert restored.lookup == result.lookup
+    assert restored.lookup is not None
+    assert restored.lookup.sheet == result.lookup.sheet
+    assert restored.lookup.context_sheet == result.lookup.context_sheet
+    assert restored.lookup.context_sheet is not None
+    assert restored.lookup.context_sheet.value == "employees"
 
 
 def test_approximate_lookup_is_marked_unsupported() -> None:

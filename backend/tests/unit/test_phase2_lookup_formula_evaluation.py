@@ -40,6 +40,7 @@ from tests.planning_helpers import make_column, make_schema
 pytestmark = pytest.mark.unit
 
 SHEET = "Employees"
+SOURCE_SHEET = "Payroll"
 
 
 @pytest.fixture
@@ -137,6 +138,29 @@ def _typed_schema(
     return base.model_copy(update={"sheets": (sheet,)})
 
 
+def _typed_schema_by_sheet(
+    base: WorkbookSchema,
+    types: dict[str, dict[str, ColumnType]],
+) -> WorkbookSchema:
+    sheets = tuple(
+        sheet.model_copy(
+            update={
+                "columns": tuple(
+                    column.model_copy(
+                        update={
+                            "data_type": types.get(sheet.name, {})
+                            .get(column.column_letter.upper(), column.data_type)
+                        }
+                    )
+                    for column in sheet.columns
+                )
+            }
+        )
+        for sheet in base.sheets
+    )
+    return base.model_copy(update={"sheets": sheets})
+
+
 @pytest.fixture
 def lookup_workbook(tmp_path: Path) -> tuple[Path, WorkbookSchema]:
     path = tmp_path / "lookups.xlsx"
@@ -171,6 +195,74 @@ def _evaluate(
     source: Any,
 ) -> Any:
     return evaluate_plan(_validate(nodes, config, schema), source, schema, config)
+
+
+def _cross_sheet_field(letter: str, header: str) -> FieldRef:
+    return FieldRef(
+        key=f"{SOURCE_SHEET}!{letter}", sheet=SOURCE_SHEET, header=header
+    )
+
+
+def _cross_sheet_nodes(
+    mode: LookupMode,
+    value: object,
+    *,
+    key: str = "A",
+    return_column: str = "B",
+    source_sheet: str = SOURCE_SHEET,
+) -> tuple[object, ...]:
+    return (
+        ScanNode(id="scan1", sheet=SHEET),
+        LookupNode(
+            id="lookup1",
+            mode=mode,
+            lookup_value=value,  # type: ignore[arg-type]
+            lookup_field=FieldRef(
+                key=f"{source_sheet}!{key}", sheet=source_sheet, header="id"
+            ),
+            return_field=FieldRef(
+                key=f"{source_sheet}!{return_column}",
+                sheet=source_sheet,
+                header="amount",
+            ),
+        ),
+        EmitNode(id="emit1", kind=EmitKind.VALUE, source_node="lookup1"),
+    )
+
+
+@pytest.fixture
+def cross_sheet_lookup_workbook(
+    tmp_path: Path,
+) -> tuple[Path, WorkbookSchema]:
+    path = tmp_path / "cross_sheet_lookups.xlsx"
+    workbook = Workbook()
+    context = workbook.active
+    context.title = SHEET
+    context.append(["id", "region"])
+    context.append(["Ann", "West"])
+    source = workbook.create_sheet(SOURCE_SHEET)
+    source.append(["id", "amount"])
+    source.append(["Ann", 100])
+    source.append(["bob", None])
+    source.append(["Cid", "#DIV/0!"])
+    source.append(["Dee", 90])
+    source.append(["Eve", 70])
+    workbook.save(path)
+    schema = _typed_schema_by_sheet(
+        load_workbook_schema(str(path)),
+        {
+            SHEET: {"A": ColumnType.TEXT, "B": ColumnType.TEXT},
+            SOURCE_SHEET: {"A": ColumnType.TEXT, "B": ColumnType.NUMERIC},
+        },
+    )
+    return path, schema
+
+
+@pytest.fixture
+def cross_sheet_lookup_source(cross_sheet_lookup_workbook: tuple[Path, WorkbookSchema]):
+    path, _ = cross_sheet_lookup_workbook
+    with open_workbook_source(path) as source:
+        yield source
 
 
 # ---------------------------------------------------------------------------
@@ -219,6 +311,73 @@ def test_all_modes_generate_exact_linted_formulas(
     assert '=""' in spec.formula
     assert spec.compatibility is FormulaCompatibility.MODERN
     assert spec.target_cell is None
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected_call"),
+    [
+        (
+            LookupMode.VLOOKUP,
+            "VLOOKUP(\"ANN\",'Payroll'!A2:B6,2,0)",
+        ),
+        (
+            LookupMode.XLOOKUP,
+            "XLOOKUP(\"ANN\",'Payroll'!A2:A6,'Payroll'!B2:B6,,0)",
+        ),
+        (
+            LookupMode.INDEX_MATCH,
+            "MATCH(\"ANN\",'Payroll'!A2:A6,0)",
+        ),
+    ],
+)
+def test_cross_sheet_formulas_are_sheet_qualified(
+    mode: LookupMode,
+    expected_call: str,
+    phase2_config: AppConfig,
+    cross_sheet_lookup_workbook: tuple[Path, WorkbookSchema],
+) -> None:
+    _, schema = cross_sheet_lookup_workbook
+    spec = _generate(
+        _cross_sheet_nodes(mode, "Ann"), phase2_config, schema
+    )
+
+    assert spec is not None
+    assert expected_call in spec.formula
+    assert "'Payroll'!A2:A6" in spec.formula
+    assert "IFERROR(" not in spec.formula
+    assert spec.formula.count("SUMPRODUCT(") == 2
+
+
+def test_cross_sheet_formula_quotes_sheet_names_with_spaces(
+    phase2_config: AppConfig,
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "quoted_sheet.xlsx"
+    workbook = Workbook()
+    context = workbook.active
+    context.title = SHEET
+    context.append(["id"])
+    context.append(["Ann"])
+    source = workbook.create_sheet("Payroll Data")
+    source.append(["id", "amount"])
+    source.append(["Ann", 100])
+    workbook.save(path)
+    schema = _typed_schema_by_sheet(
+        load_workbook_schema(str(path)),
+        {"Payroll Data": {"A": ColumnType.TEXT, "B": ColumnType.NUMERIC}},
+    )
+
+    spec = _generate(
+        _cross_sheet_nodes(
+            LookupMode.XLOOKUP, "Ann", source_sheet="Payroll Data"
+        ),
+        phase2_config,
+        schema,
+    )
+
+    assert spec is not None
+    assert "'Payroll Data'!A2:A2" in spec.formula
+    assert "'Payroll Data'!B2:B2" in spec.formula
 
 
 def test_xlookup_is_gated_for_legacy_profile(
@@ -538,6 +697,99 @@ def test_formula_ranges_and_value_match_independent_lookup(
     assert outcome.value.value == 100
     worksheet = lookup_source.workbook_values[SHEET]
     assert worksheet["C2"].value == 100
+
+
+@pytest.mark.parametrize("mode", tuple(LookupMode))
+def test_cross_sheet_formula_ranges_match_independent_lookup(
+    mode: LookupMode,
+    phase2_config: AppConfig,
+    cross_sheet_lookup_workbook: tuple[Path, WorkbookSchema],
+    cross_sheet_lookup_source: Any,
+) -> None:
+    _, schema = cross_sheet_lookup_workbook
+    nodes = _cross_sheet_nodes(mode, "ann")
+    plan = _validate(nodes, phase2_config, schema)
+    spec = generate_formula(plan, schema, phase2_config)
+    outcome = evaluate_plan(plan, cross_sheet_lookup_source, schema, phase2_config)
+
+    assert spec is not None
+    assert "'Payroll'!A2:A6" in spec.formula
+    assert outcome.value.value == 100
+    worksheet = cross_sheet_lookup_source.workbook_values[SOURCE_SHEET]
+    assert worksheet["B2"].value == 100
+
+
+@pytest.mark.parametrize(
+    ("value", "expectation", "formula_marker"),
+    [
+        ("ann", "value", '"ANN"'),
+        ("bob", "blank", '=""'),
+        ("Cid", "error", '"CID"'),
+        ("nobody", "no-match", "NA()"),
+    ],
+)
+def test_cross_sheet_formula_guard_and_evaluator_agree(
+    value: str,
+    expectation: str,
+    formula_marker: str,
+    phase2_config: AppConfig,
+    cross_sheet_lookup_workbook: tuple[Path, WorkbookSchema],
+    cross_sheet_lookup_source: Any,
+) -> None:
+    _, schema = cross_sheet_lookup_workbook
+    nodes = _cross_sheet_nodes(LookupMode.XLOOKUP, value)
+    spec = _generate(nodes, phase2_config, schema)
+    assert spec is not None
+    assert formula_marker in spec.formula
+
+    if expectation == "no-match":
+        with pytest.raises(ExecutionError) as info:
+            _evaluate(
+                nodes, phase2_config, schema, cross_sheet_lookup_source
+            )
+        assert info.value.code == "lookup-no-match"
+        return
+
+    outcome = _evaluate(nodes, phase2_config, schema, cross_sheet_lookup_source)
+    if expectation == "value":
+        assert outcome.value.value == 100
+    elif expectation == "blank":
+        assert outcome.value == IndependentValue(is_nan=True)
+    else:
+        assert outcome.value == IndependentValue(error="#DIV/0!")
+
+
+def test_cross_sheet_duplicate_exact_match_is_rejected(
+    phase2_config: AppConfig,
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "cross_sheet_duplicate.xlsx"
+    workbook = Workbook()
+    context = workbook.active
+    context.title = SHEET
+    context.append(["id"])
+    context.append(["Ann"])
+    source = workbook.create_sheet(SOURCE_SHEET)
+    source.append(["id", "amount"])
+    source.append(["Ann", 100])
+    source.append(["ann", 200])
+    workbook.save(path)
+    schema = _typed_schema_by_sheet(
+        load_workbook_schema(str(path)),
+        {SOURCE_SHEET: {"A": ColumnType.TEXT, "B": ColumnType.NUMERIC}},
+    )
+
+    with open_workbook_source(path) as source_view:
+        with pytest.raises(ExecutionError) as info:
+            _evaluate(
+                _cross_sheet_nodes(LookupMode.VLOOKUP, "Ann"),
+                phase2_config,
+                schema,
+                source_view,
+            )
+
+    assert info.value.code == "lookup-ambiguous"
+    assert info.value.details["match_count"] == 2
 
 
 @pytest.mark.parametrize(

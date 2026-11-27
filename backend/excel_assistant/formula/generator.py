@@ -62,7 +62,7 @@ from excel_assistant.schemas.planning import (
     require_validation_issued_plan,
     require_validated_plan,
 )
-from excel_assistant.schemas.workbook import ColumnType, WorkbookSchema
+from excel_assistant.schemas.workbook import ColumnType, SheetMeta, WorkbookSchema
 
 # ---------------------------------------------------------------------------
 # Constants and small helpers
@@ -791,12 +791,12 @@ def _lookup_formula(
         )
 
     literal = _lookup_literal(node, context, note)
-    key_range = context.field_range(node.lookup_field)
-    return_range = context.field_range(node.return_field)
+    key_range = context.field_range(node.lookup_field, node_id=node.id)
+    return_range = context.field_range(node.return_field, node_id=node.id)
 
     if node.mode is LookupMode.VLOOKUP:
-        key_column = context._column_letter(node.lookup_field)
-        return_column = context._column_letter(node.return_field)
+        key_column = context.column_letter(node.lookup_field, node_id=node.id)
+        return_column = context.column_letter(node.return_field, node_id=node.id)
         key_index = column_index_from_string(key_column)
         return_index = column_index_from_string(return_column)
         if return_index < key_index:
@@ -807,7 +807,9 @@ def _lookup_formula(
                 lookup_field=node.lookup_field.key,
                 return_field=node.return_field.key,
             )
-        table_range = context._qualified(key_column, return_column)
+        table_range = context.contiguous_field_range(
+            node.lookup_field, node.return_field, node_id=node.id
+        )
         base = (
             f"{note('VLOOKUP')}({literal.expression},{table_range},"
             f"{return_index - key_index + 1},0)"
@@ -1102,13 +1104,80 @@ class _FormulaContext:
             explicit_range=None,
         )
 
-    def _column_letter(self, field: FieldRef) -> str:
+    @staticmethod
+    def _full_bounds(sheet: SheetMeta, *, node_id: str) -> _Bounds:
+        """Derive the full cached data rectangle for a non-scan worksheet."""
+
+        header = sheet.header_config
+        header_end = header.start_row + header.row_count - 1
+        start_row = header_end + 1
+        end_row = start_row + sheet.row_count - 1
+        if sheet.row_count <= 0 or end_row < start_row:
+            raise _execution_error(
+                "Workbook schema has no derivable data rows for lookup sheet",
+                reason="empty-data-range",
+                sheet=sheet.name,
+                node=node_id,
+            )
+        columns = sorted(sheet.columns, key=lambda column: column.index)
+        if not columns:
+            raise _execution_error(
+                "Workbook schema has no addressable columns for lookup sheet",
+                reason="empty-data-range",
+                sheet=sheet.name,
+                node=node_id,
+            )
+        return _Bounds(
+            start_row=start_row,
+            end_row=end_row,
+            start_column=columns[0].column_letter.upper(),
+            end_column=columns[-1].column_letter.upper(),
+            explicit_range=None,
+        )
+
+    def _sheet_context(
+        self,
+        field: FieldRef,
+        *,
+        node_id: str,
+    ) -> tuple[str, _Bounds]:
+        """Resolve the owning worksheet and row range for one field."""
+
+        column = self.schema.column_by_key(field.key)
+        if column is not None and column.sheet != field.sheet:
+            raise _execution_error(
+                f"Field {field.key!r} belongs to sheet {column.sheet!r}, but "
+                f"declares {field.sheet!r}",
+                reason="field-scope-mismatch",
+                field=field.key,
+            )
+        if field.sheet.casefold() == self.sheet_name.casefold():
+            return self.sheet_name, self.bounds
+        sheet = self.schema.sheet(field.sheet)
+        if sheet is None:
+            raise _execution_error(
+                f"Lookup sheet {field.sheet!r} is absent from the workbook schema",
+                reason="unresolved-sheet",
+                sheet=field.sheet,
+                node=node_id,
+            )
+        return sheet.name, self._full_bounds(sheet, node_id=node_id)
+
+    def _column_letter(
+        self,
+        field: FieldRef,
+        *,
+        sheet_name: str | None = None,
+        bounds: _Bounds | None = None,
+    ) -> str:
+        owner = sheet_name or self.sheet_name
+        selected_bounds = bounds or self.bounds
         column = self.schema.column_by_key(field.key)
         if column is not None:
-            if column.sheet != self.sheet_name:
+            if column.sheet != owner:
                 raise _execution_error(
                     f"Field {field.key!r} belongs to sheet {column.sheet!r}, "
-                    f"but the plan scans {self.sheet_name!r}",
+                    f"but the resolved range is on {owner!r}",
                     reason="field-scope-mismatch",
                     field=field.key,
                 )
@@ -1129,16 +1198,16 @@ class _FormulaContext:
                     exc.message, reason="unresolved-field", **exc.details
                 ) from exc
             letter = candidate
-        if self.bounds.explicit_range is not None:
-            min_col, _, max_col, _ = range_boundaries(self.bounds.explicit_range)
+        if selected_bounds.explicit_range is not None:
+            min_col, _, max_col, _ = range_boundaries(selected_bounds.explicit_range)
             index = column_index_from_string(letter)
             if index < min_col or index > max_col:
                 raise _execution_error(
                     f"Field {field.key!r} resolves to column {letter}, which is "
-                    f"outside scan range {self.bounds.explicit_range!r}",
+                    f"outside scan range {selected_bounds.explicit_range!r}",
                     reason="field-scope-mismatch",
                     field=field.key,
-                    cell_range=self.bounds.explicit_range,
+                    cell_range=selected_bounds.explicit_range,
                 )
         return letter
 
@@ -1146,15 +1215,69 @@ class _FormulaContext:
         column = self.schema.column_by_key(field.key)
         return column is not None and column.data_type is ColumnType.DATE
 
-    def _qualified(self, start_column: str, end_column: str) -> str:
-        sheet = _quote_sheet(self.sheet_name)
-        start = f"{start_column}{self.bounds.start_row}"
-        end = f"{end_column}{self.bounds.end_row}"
+    def _qualified(
+        self,
+        start_column: str,
+        end_column: str,
+        *,
+        sheet_name: str | None = None,
+        bounds: _Bounds | None = None,
+    ) -> str:
+        owner = sheet_name or self.sheet_name
+        selected_bounds = bounds or self.bounds
+        sheet = _quote_sheet(owner)
+        start = f"{start_column}{selected_bounds.start_row}"
+        end = f"{end_column}{selected_bounds.end_row}"
         return f"{sheet}!{start}:{end}"
 
-    def field_range(self, field: FieldRef) -> str:
-        letter = self._column_letter(field)
-        return self._qualified(letter, letter)
+    def field_range(self, field: FieldRef, *, node_id: str = "lookup") -> str:
+        sheet_name, bounds = self._sheet_context(field, node_id=node_id)
+        letter = self._column_letter(field, sheet_name=sheet_name, bounds=bounds)
+        return self._qualified(letter, letter, sheet_name=sheet_name, bounds=bounds)
+
+    def column_letter(
+        self,
+        field: FieldRef,
+        *,
+        node_id: str = "lookup",
+    ) -> str:
+        sheet_name, bounds = self._sheet_context(field, node_id=node_id)
+        return self._column_letter(field, sheet_name=sheet_name, bounds=bounds)
+
+    def contiguous_field_range(
+        self,
+        start_field: FieldRef,
+        end_field: FieldRef,
+        *,
+        node_id: str = "lookup",
+    ) -> str:
+        start_sheet, start_bounds = self._sheet_context(start_field, node_id=node_id)
+        end_sheet, end_bounds = self._sheet_context(end_field, node_id=node_id)
+        if start_sheet.casefold() != end_sheet.casefold():
+            raise _execution_error(
+                "VLOOKUP requires key and return fields on one worksheet",
+                reason="field-scope-mismatch",
+                node=node_id,
+                sheets=sorted({start_sheet, end_sheet}, key=str.casefold),
+            )
+        if start_bounds != end_bounds:
+            raise _execution_error(
+                "VLOOKUP requires key and return fields in one data range",
+                reason="field-scope-mismatch",
+                node=node_id,
+            )
+        start_column = self._column_letter(
+            start_field, sheet_name=start_sheet, bounds=start_bounds
+        )
+        end_column = self._column_letter(
+            end_field, sheet_name=start_sheet, bounds=start_bounds
+        )
+        return self._qualified(
+            start_column,
+            end_column,
+            sheet_name=start_sheet,
+            bounds=start_bounds,
+        )
 
     def value_range(self, field: FieldRef | None) -> str:
         if field is None:

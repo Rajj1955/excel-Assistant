@@ -358,7 +358,11 @@ class LookupSpec(BaseModel):
     lookup_value: ScalarLiteral = None
     lookup_field: DetectedEntity | None = None
     return_field: DetectedEntity | None = None
+    # ``sheet`` is the lookup source sheet. ``context_sheet`` is the optional
+    # scan/output sheet when the lookup table lives elsewhere. Both stay
+    # unresolved evidence; the planner alone binds them to workbook sheets.
     sheet: DetectedEntity | None = None
+    context_sheet: DetectedEntity | None = None
     approximate: bool = False
     warnings: tuple[str, ...] = ()
 

@@ -33,6 +33,10 @@ _OFFLINE_VARS = {
     "TOKENIZERS_PARALLELISM",
 }
 _VLOOKUP_QUERY = "vlookup salary for employee 101 by employee id in Employees"
+_CROSS_SHEET_VLOOKUP_QUERY = (
+    "vlookup salary for employee 101 by employee id on lookup source sheet "
+    "Payroll in context sheet Employees"
+)
 
 
 class _RecordingPredictor:
@@ -74,6 +78,32 @@ def _workbook(
     )
     for row in data:
         sheet.append(list(row))
+    workbook.save(path)
+    workbook.close()
+    return path
+
+
+def _cross_sheet_workbook(
+    tmp_path: Path,
+    name: str,
+    rows: tuple[tuple[object, object], ...] | None = None,
+    *,
+    include_uncached: bool = False,
+) -> Path:
+    path = tmp_path / name
+    workbook = Workbook()
+    context = workbook.active
+    context.title = "Employees"
+    context.append(["employee id", "region"])
+    context.append([101, "Sales"])
+    context.append([102, "West"])
+    source = workbook.create_sheet("Payroll")
+    source.append(["employee id", "salary", "audit"])
+    data = rows or ((101, 100), (102, 90), (103, 70), (104, 50))
+    for row in data:
+        source.append(list(row))
+    if include_uncached:
+        source["C2"] = "=1+1"
     workbook.save(path)
     workbook.close()
     return path
@@ -166,6 +196,151 @@ def test_all_lookup_methods_execute_end_to_end(
     assert _sha256(source) == source_hash
     assert Path(execution["output_path"]).exists()
     json.dumps(response.model_dump(mode="json"), allow_nan=False)
+
+
+@pytest.mark.parametrize(
+    ("method", "query", "expected_call", "expected_functions"),
+    [
+        (
+            "vlookup",
+            _CROSS_SHEET_VLOOKUP_QUERY,
+            "VLOOKUP(101,'Payroll'!A2:B5,2,0)",
+            ("VLOOKUP",),
+        ),
+        (
+            "xlookup",
+            "xlookup salary by employee id for 101 on lookup source sheet "
+            "Payroll in context sheet Employees",
+            "XLOOKUP(101,'Payroll'!A2:A5,'Payroll'!B2:B5,,0)",
+            ("XLOOKUP",),
+        ),
+        (
+            "index_match",
+            "index match salary by employee id for 101 on lookup source sheet "
+            "Payroll in context sheet Employees",
+            "MATCH(101,'Payroll'!A2:A5,0)",
+            ("INDEX", "MATCH"),
+        ),
+    ],
+)
+def test_cross_sheet_lookup_executes_end_to_end(
+    tmp_path: Path,
+    config: AppConfig,
+    method: str,
+    query: str,
+    expected_call: str,
+    expected_functions: tuple[str, ...],
+) -> None:
+    source = _cross_sheet_workbook(tmp_path, f"cross-{method}.xlsx")
+    source_hash = _sha256(source)
+
+    response = run_query(
+        query,
+        source,
+        config=_config(config, phase=2),
+        session_id=f"cross-lookup-{method}",
+    )
+
+    assert response.status is ResponseStatus.OK
+    assert response.data["intent"] == "lookup"
+    assert response.data["source"] == "rules"
+    assert response.data["validation"]["passed"] is True
+    execution = response.data["execution"]
+    assert execution["status"] == "ok"
+    assert execution["value"]["value"] == 100
+    assert execution["formula_written"] is False
+    formula = execution["formula"]["formula"]
+    assert expected_call in formula
+    for function in expected_functions:
+        assert function in execution["formula"]["functions_used"]
+    assert formula.count("SUMPRODUCT(") == 2
+    assert _sha256(source) == source_hash
+    assert Path(execution["output_path"]).exists()
+    json.dumps(response.model_dump(mode="json"), allow_nan=False)
+
+
+@pytest.mark.parametrize(
+    ("rows", "query", "code"),
+    [
+        (
+            ((101, 100), (101, 200)),
+            _CROSS_SHEET_VLOOKUP_QUERY,
+            "lookup-ambiguous",
+        ),
+        (
+            ((101, 100),),
+            "vlookup salary for 999 by employee id on lookup source sheet "
+            "Payroll in context sheet Employees",
+            "lookup-no-match",
+        ),
+    ],
+)
+def test_cross_sheet_duplicate_and_no_match_errors_propagate(
+    tmp_path: Path,
+    config: AppConfig,
+    rows: tuple[tuple[object, object], ...],
+    query: str,
+    code: str,
+) -> None:
+    source = _cross_sheet_workbook(tmp_path, f"cross-{code}.xlsx", rows)
+
+    response = run_query(query, source, config=_config(config, phase=2))
+
+    _assert_typed_execution_error(response, code)
+
+
+def test_cross_sheet_blank_and_error_returns_are_preserved(
+    tmp_path: Path,
+    config: AppConfig,
+) -> None:
+    source = _cross_sheet_workbook(
+        tmp_path,
+        "cross-special.xlsx",
+        ((101, None), (102, "#DIV/0!"), (103, 80)),
+    )
+
+    blank = run_query(
+        "xlookup salary by employee id for 101 on lookup source sheet Payroll "
+        "in context sheet Employees",
+        source,
+        config=_config(config, phase=2),
+    )
+    errored = run_query(
+        "xlookup salary by employee id for 102 on lookup source sheet Payroll "
+        "in context sheet Employees",
+        source,
+        config=_config(config, phase=2),
+    )
+
+    assert blank.status is ResponseStatus.OK
+    assert blank.data["execution"]["value"]["is_nan"] is True
+    assert errored.status is ResponseStatus.ERROR
+    assert errored.data["validation"]["independent_value"]["error"] == "#DIV/0!"
+
+
+def test_uncached_formula_on_secondary_sheet_is_disclosed(
+    tmp_path: Path,
+    config: AppConfig,
+) -> None:
+    source = _cross_sheet_workbook(
+        tmp_path, "cross-uncached.xlsx", include_uncached=True
+    )
+
+    response = run_query(
+        _CROSS_SHEET_VLOOKUP_QUERY,
+        source,
+        config=_config(config, phase=2),
+    )
+
+    assert response.status is ResponseStatus.OK
+    assert response.data["execution"]["value"]["value"] == 100
+    integrity = response.data["source_integrity"]
+    assert integrity["has_uncached"] is True
+    cells = integrity["uncached_formula_cells"]
+    assert any(
+        cell["sheet"].casefold() == "payroll" and cell["cell"] == "C2"
+        for cell in cells
+    )
 
 
 def test_phase_one_rejects_lookup_before_workbook_access(
@@ -458,3 +633,72 @@ with tempfile.TemporaryDirectory() as folder:
     payload = json.loads(completed.stdout.strip().splitlines()[-1])
     assert payload["status"] == "ok"
     assert payload["value"] == 100
+
+
+def test_phase_two_cross_sheet_lookup_runs_without_network_access() -> None:
+    code = """
+import json
+import socket
+import tempfile
+from pathlib import Path
+
+
+def blocked(*args, **kwargs):
+    raise RuntimeError("network access attempted")
+
+
+socket.socket.connect = blocked
+socket.socket.connect_ex = blocked
+socket.create_connection = blocked
+socket.getaddrinfo = blocked
+socket.gethostbyname = blocked
+
+from openpyxl import Workbook
+from excel_assistant.pipeline import run_query
+
+with tempfile.TemporaryDirectory() as folder:
+    path = Path(folder) / "book.xlsx"
+    workbook = Workbook()
+    context = workbook.active
+    context.title = "Employees"
+    context.append(["employee id", "region"])
+    context.append([101, "Sales"])
+    source = workbook.create_sheet("Payroll")
+    source.append(["employee id", "salary"])
+    source.append([101, 100])
+    workbook.save(path)
+    workbook.close()
+    response = run_query(
+        "vlookup salary for 101 by employee id on lookup source sheet Payroll "
+        "in context sheet Employees",
+        path,
+        session_id="offline-cross-sheet-lookup",
+    )
+    execution = response.data["execution"]
+    print(json.dumps({
+        "status": response.status.value,
+        "value": execution["value"]["value"],
+        "formula": execution["formula"]["formula"],
+    }))
+"""
+    env = {key: value for key, value in os.environ.items() if key not in _OFFLINE_VARS}
+    env["PYTHONPATH"] = str(BACKEND_ROOT)
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["EXCEL_ASSISTANT_PHASE"] = "2"
+    env["EXCEL_ASSISTANT_SEMANTIC_ENABLED"] = "false"
+
+    completed = subprocess.run(
+        [sys.executable, "-B", "-c", code],
+        cwd=BACKEND_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    payload = json.loads(completed.stdout.strip().splitlines()[-1])
+    assert payload["status"] == "ok"
+    assert payload["value"] == 100
+    assert "'Payroll'!" in payload["formula"]

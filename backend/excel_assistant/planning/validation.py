@@ -115,18 +115,26 @@ def _condition_refs(node: BaseModel) -> Iterator[str]:
 
 
 def _check_field_scope(nodes: Sequence[BaseModel], scan_sheet: str) -> None:
-    """Reject fields outside the single sheet scanned by the plan."""
+    """Reject fields outside each node's permitted worksheet scope.
+
+    Ordinary nodes remain restricted to the single scanned worksheet. A
+    ``LookupNode`` may reference its bound lookup source sheet.
+    """
 
     for node in nodes:
+        allowed = {scan_sheet}
+        if isinstance(node, LookupNode):
+            allowed.update({node.lookup_field.sheet, node.return_field.sheet})
         for field in _field_refs(node):
-            if field.sheet != scan_sheet:
+            if field.sheet not in allowed:
                 raise _invalid(
-                    f"field {field.key!r} declares sheet {field.sheet!r}, but "
-                    f"this plan scans only {scan_sheet!r}",
+                    f"field {field.key!r} declares sheet {field.sheet!r}, which "
+                    f"is outside the permitted scope of node {node.id!r}",
                     node=node.id,
                     field=field.key,
                     expected_sheet=scan_sheet,
                     actual_sheet=field.sheet,
+                    allowed_sheets=sorted(allowed, key=str.casefold),
                 )
 
 
@@ -415,20 +423,19 @@ def _check_lookup_node(
             node=node.id,
             field=node.return_field.key,
         )
-    sheets = {
-        scan_sheet,
+    source_sheets = {
         node.lookup_field.sheet,
         node.return_field.sheet,
         getattr(lookup_column, "sheet"),
         getattr(return_column, "sheet"),
     }
-    if len(sheets) != 1:
+    if len(source_sheets) != 1:
         raise _invalid(
-            f"lookup node {node.id!r} must read both fields from scan sheet "
-            f"{scan_sheet!r}",
+            f"lookup node {node.id!r} must read both fields from one lookup "
+            "source worksheet",
             node=node.id,
-            sheets=sorted(sheets, key=str.casefold),
-            expected_sheet=scan_sheet,
+            sheets=sorted(source_sheets, key=str.casefold),
+            scan_sheet=scan_sheet,
         )
 
     _check_lookup_literal(

@@ -1116,3 +1116,34 @@ Streamlit/Playwright checks are opt-in and skipped by default because they need
 a browser binary and a caller-supplied workbook; they cover upload, visible
 values/rows, downloaded contents, console/page errors, source workbook hash,
 cleared uploads and cancellation.
+
+---
+
+## D-060 - Exact cross-sheet lookups use explicit sheet roles
+
+**Decision.** Phase 2 lookups distinguish the scan/context worksheet from the
+lookup source worksheet. NLU may emit both only when their roles are explicit or
+when one unlabelled worksheet completes exactly one explicit role; otherwise it
+withholds the evidence. The planner binds both role entities to canonical
+workbook sheet names and resolves the lookup key and return fields against the
+lookup source only. Validation permits cross-sheet field references exclusively
+inside that lookup node and still requires both fields to live on one physical
+worksheet. The evaluator loads that secondary worksheet's cached values, and
+formula generation qualifies each range from the field's owning sheet. VLOOKUP
+additionally requires the two fields to share one contiguous data range on that
+sheet.
+
+**Reason.** The roadmap promises cross-sheet lookups, but a worksheet name alone
+does not say whether it is the output context or the lookup table. Choosing by
+word order or sheet order would guess. Keeping both roles unresolved until the
+workbook-aware planner makes the choice preserves the NLU purity boundary and
+the rule-origin execution gate. A single physical lookup sheet preserves exact
+row alignment for scalar lookups and keeps duplicate/no-match semantics
+identical to the single-sheet case.
+
+**Consequence.** Existing single-sheet plan IDs, formulas and values are
+unchanged. Exact-only and scalar-only remain enforced; approximate lookup,
+table-returning lookup and split key/return sheets are still rejected. Ordinary
+cross-sheet filter/sort/aggregate fields remain rejected. All execution still
+requires a `ValidatedPlan`. Lookup joins are defined separately in D-061 and
+remain blocked at Phase 1.

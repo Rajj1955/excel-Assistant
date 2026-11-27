@@ -263,7 +263,7 @@ ConfidenceDecision (rules PROCEED only) + WorkbookSchema + AppConfig
        -> translate ConditionSpec/ConditionGroup into AST predicates
        -> assemble Scan/Filter/Aggregate/Sort/Emit/Write nodes
   -> validate_plan()
-       -> contracts, node order, reachability, single-sheet scope, bounded A1
+       -> contracts, node order, reachability, role-scoped sheet access, bounded A1
        -> ranges, field identity, literal types, operators, schema version,
           BETWEEN ordering and calendar-date validity
        -> phase gate, terminal nodes, write shape, unreliable-schema gate
@@ -285,9 +285,13 @@ ConfidenceDecision (rules PROCEED only) + WorkbookSchema + AppConfig
   to `not_in`; nested logical groups retain their shape.
 * `planning/types.py` and `planning/validation.py` reject incompatible literals
   and operators instead of coercing them. The validator also rejects unreachable
-  nodes, cross-sheet fields, out-of-grid A1 targets, malformed ranges, unknown
-  schema versions, inverted `BETWEEN` bounds, invalid calendar dates and
-  aggregate references on non-numeric fields; it is the sole token issuer.
+  nodes, unbound cross-sheet fields, cross-sheet fields in ordinary filter/sort/
+  aggregate nodes, out-of-grid A1 targets, malformed ranges, unknown schema
+  versions, inverted `BETWEEN` bounds, invalid calendar dates and aggregate
+  references on non-numeric fields; it is the sole token issuer.
+* Exact Phase 2 lookups resolve the scan/context sheet and the lookup source
+  sheet independently. Both lookup and return fields must resolve to the same
+  lookup source worksheet; split key/return sheets remain rejected.
 * `planning/a1.py` provides one bounded A1 cell/range parser for scan ranges and
   write targets.
 * `planning/serialization.py` uses canonical JSON, reports malformed payloads as

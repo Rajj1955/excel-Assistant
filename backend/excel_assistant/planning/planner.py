@@ -531,21 +531,23 @@ class OperationPlanner:
                 aggregate=result.aggregate_function.value,
             )
 
-        sheet = self._lookup_sheet(result, lookup, schema)
+        scan_sheet, lookup_sheet = self._lookup_sheets(result, lookup, schema)
         resolver = FieldResolver(
             self.config,
             schema,
-            preferred_sheet=sheet,
+            preferred_sheet=lookup_sheet,
             resolutions=result.resolutions,
         )
         try:
             lookup_ref = resolver.resolve(lookup.lookup_field)
             return_ref = resolver.resolve(lookup.return_field)
-            if lookup_ref.sheet != sheet or return_ref.sheet != sheet:
+            if lookup_ref.sheet != lookup_sheet or return_ref.sheet != lookup_sheet:
                 raise planning_error(
                     PlanRejectionReason.INVALID_PLAN,
-                    "lookup and return fields must resolve to the scan worksheet",
-                    sheet=sheet,
+                    "lookup and return fields must resolve to the lookup source "
+                    "worksheet",
+                    sheet=lookup_sheet,
+                    scan_sheet=scan_sheet,
                     lookup_field=lookup_ref.key,
                     return_field=return_ref.key,
                 )
@@ -586,7 +588,7 @@ class OperationPlanner:
                 )
 
             nodes = (
-                ScanNode(id="scan1", sheet=sheet),
+                ScanNode(id="scan1", sheet=scan_sheet),
                 LookupNode(
                     id="lookup1",
                     mode=LookupMode(lookup.mode.value),
@@ -607,6 +609,60 @@ class OperationPlanner:
             raise with_traces(exc, resolver.traces) from exc
         except ValidationError as exc:
             raise with_traces(validation_error(exc), resolver.traces) from exc
+
+    @staticmethod
+    def _named_sheet(
+        entity: DetectedEntity | None,
+        schema: WorkbookSchema,
+        *,
+        role: str,
+    ) -> str:
+        """Bind one explicit sheet entity to its canonical workbook name."""
+
+        if entity is None:
+            raise planning_error(
+                PlanRejectionReason.MISSING_PARAMETER,
+                f"no worksheet was named for {role}",
+                role=role,
+            )
+        target = _entity_text(entity)
+        sheet = schema.sheet(target)
+        if sheet is None:
+            raise planning_error(
+                PlanRejectionReason.UNRESOLVED_FIELD,
+                f"{role} {target!r} is not in this workbook",
+                role=role,
+                sheet=target,
+            )
+        return sheet.name
+
+    def _lookup_sheets(
+        self,
+        result: NLUResult,
+        lookup: LookupSpec,
+        schema: WorkbookSchema,
+    ) -> tuple[str, str]:
+        """Resolve the scan sheet and the lookup source sheet independently."""
+
+        if lookup.context_sheet is not None:
+            scan_sheet = self._named_sheet(
+                lookup.context_sheet, schema, role="lookup context sheet"
+            )
+            if lookup.sheet is None:
+                raise planning_error(
+                    PlanRejectionReason.MISSING_PARAMETER,
+                    "no worksheet was named for lookup source sheet; a "
+                    "context sheet does not imply a separate lookup source",
+                    role="lookup source sheet",
+                    scan_sheet=scan_sheet,
+                )
+            source_sheet = self._named_sheet(
+                lookup.sheet, schema, role="lookup source sheet"
+            )
+            return scan_sheet, source_sheet
+
+        source_sheet = self._lookup_sheet(result, lookup, schema)
+        return source_sheet, source_sheet
 
     def _lookup_sheet(
         self,

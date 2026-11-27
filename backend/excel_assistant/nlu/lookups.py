@@ -75,7 +75,9 @@ _BOUNDED_SHEET_NAME: Final[str] = (
     r"(?P<sheet>[\"']?"
     + _SHEET_WORD
     + r"(?:\s+(?!the\b|a\b|an\b|in\b|on\b|from\b|for\b|with\b|where\b|"
-    r"and\b|or\b|sheet\b|worksheet\b|tab\b|table\b)"
+    r"by\b|using\b|via\b|and\b|or\b|sheet\b|worksheet\b|tab\b|table\b|"
+    r"context\b|scan\b|primary\b|main\b|output\b|result\b|lookup\b|"
+    r"source\b|called\b|named\b)"
     + _SHEET_WORD
     + r"){0,3}[\"']?)"
 )
@@ -94,6 +96,21 @@ _EXPLICIT_SHEET_PATTERNS: Final[tuple[re.Pattern[str], ...]] = (
 
 _GENERIC_SHEET_PATTERN: Final[re.Pattern[str]] = re.compile(
     rf"\b(?:in|on|from)\s+(?:the\s+)?{_SHEET_NAME}",
+    re.IGNORECASE,
+)
+
+# Explicit role cues let the NLU distinguish the worksheet being scanned from
+# the worksheet that owns the lookup table. A single unlabelled sheet keeps its
+# historical meaning: it is the lookup source.
+_CONTEXT_SHEET_PATTERN: Final[re.Pattern[str]] = re.compile(
+    rf"\b(?:context|scan|primary|main|output|result)\s+"
+    rf"(?:sheet|worksheet|tab)\s+(?:called\s+|named\s+)?{_BOUNDED_SHEET_NAME}",
+    re.IGNORECASE,
+)
+
+_SOURCE_SHEET_PATTERN: Final[re.Pattern[str]] = re.compile(
+    rf"\b(?:lookup(?:\s+source)?|source)\s+"
+    rf"(?:sheet|worksheet|tab)\s+(?:called\s+|named\s+)?{_BOUNDED_SHEET_NAME}",
     re.IGNORECASE,
 )
 
@@ -164,9 +181,23 @@ _SHEET_STOP_WORDS: Final[frozenset[str]] = frozenset(
 
 _SHEET_LEADING_STOP_WORDS: Final[frozenset[str]] = _SHEET_STOP_WORDS
 
-_SHEET_TRAILING_STOP_WORDS: Final[frozenset[str]] = _SHEET_STOP_WORDS - {
+_SHEET_TRAILING_STOP_WORDS: Final[frozenset[str]] = (_SHEET_STOP_WORDS - {
     "and",
     "or",
+}) | {
+    "by",
+    "called",
+    "context",
+    "lookup",
+    "main",
+    "named",
+    "output",
+    "primary",
+    "result",
+    "scan",
+    "source",
+    "using",
+    "via",
 }
 
 _VALUE_PREFIX_WORDS: Final[frozenset[str]] = frozenset(
@@ -214,6 +245,14 @@ class LookupParseResult:
 class _ValueParse:
     value: ScalarLiteral = None
     unsafe: bool = False
+
+
+@dataclass(frozen=True)
+class _SheetParse:
+    source: DetectedEntity | None = None
+    context: DetectedEntity | None = None
+    spans: tuple[tuple[int, int], ...] = ()
+    role_spans: tuple[tuple[int, int], ...] = ()
 
 
 def _trim_phrase(
@@ -380,6 +419,7 @@ def _detect_mode(normalized: str, warnings: list[str]) -> LookupMethod | None:
 def _detect_return_field(
     preprocessed: PreprocessedQuery,
     warnings: list[str],
+    sheet_spans: list[tuple[int, int]] | None = None,
 ) -> DetectedEntity | None:
     candidates: list[DetectedEntity] = []
     for match in _FIELD_AFTER_METHOD_PATTERN.finditer(preprocessed.normalized):
@@ -389,7 +429,14 @@ def _detect_return_field(
             _FIELD_LEADING_STOP_WORDS,
             _FIELD_TRAILING_STOP_WORDS,
         )
-        if not phrase or not _looks_like_field(phrase):
+        if (
+            not phrase
+            or not _looks_like_field(phrase)
+            or any(
+                _overlaps(start, end, sheet_start, sheet_end)
+                for sheet_start, sheet_end in (sheet_spans or ())
+            )
+        ):
             continue
         if _has_multiple_items(phrase):
             warnings.append(
@@ -474,11 +521,31 @@ def _detect_key_field(
 def _detect_sheet(
     preprocessed: PreprocessedQuery,
     warnings: list[str],
-) -> tuple[DetectedEntity | None, list[tuple[int, int]]]:
-    candidates: list[DetectedEntity] = []
+) -> _SheetParse:
+    source_candidates: list[DetectedEntity] = []
+    context_candidates: list[DetectedEntity] = []
+    unlabelled: list[DetectedEntity] = []
     all_spans: list[tuple[int, int]] = []
+    role_spans: list[tuple[int, int]] = []
 
-    for pattern in _EXPLICIT_SHEET_PATTERNS:
+    def ambiguous() -> _SheetParse:
+        if not any(
+            warning.startswith(
+                "ambiguous-lookup-evidence: multiple worksheets"
+            )
+            for warning in warnings
+        ):
+            warnings.append(
+                "ambiguous-lookup-evidence: multiple worksheets were "
+                "requested; no worksheet was selected."
+            )
+        return _SheetParse(spans=tuple(all_spans), role_spans=tuple(role_spans))
+
+    def collect_role(
+        pattern: re.Pattern[str],
+        target: list[DetectedEntity],
+        confidence: float,
+    ) -> bool:
         for match in pattern.finditer(preprocessed.normalized):
             phrase, start, end = _trim_phrase(
                 match.group("sheet"),
@@ -489,11 +556,43 @@ def _detect_sheet(
             if not phrase:
                 continue
             if _has_multiple_items(phrase):
-                warnings.append(
-                    "ambiguous-lookup-evidence: multiple worksheets were "
-                    "requested; no worksheet was selected."
-                )
-                return None, all_spans
+                ambiguous()
+                return False
+            entity = _entity(
+                preprocessed,
+                kind=EntityKind.SHEET,
+                start=start,
+                end=end,
+                value=_sheet_value(phrase),
+                confidence=confidence,
+                strip_quotes=True,
+            )
+            if entity is not None:
+                target.append(entity)
+                all_spans.append((start, end))
+                role_spans.append((match.start(), match.end()))
+        return True
+
+    if not collect_role(_SOURCE_SHEET_PATTERN, source_candidates, 0.96):
+        return _SheetParse(spans=tuple(all_spans), role_spans=tuple(role_spans))
+    if not collect_role(_CONTEXT_SHEET_PATTERN, context_candidates, 0.96):
+        return _SheetParse(spans=tuple(all_spans), role_spans=tuple(role_spans))
+
+    for pattern in _EXPLICIT_SHEET_PATTERNS:
+        for match in pattern.finditer(preprocessed.normalized):
+            phrase, start, end = _trim_phrase(
+                match.group("sheet"),
+                match.start("sheet"),
+                _SHEET_LEADING_STOP_WORDS,
+                _SHEET_TRAILING_STOP_WORDS,
+            )
+            if not phrase or any(
+                _overlaps(start, end, used_start, used_end)
+                for used_start, used_end in (*all_spans, *role_spans)
+            ):
+                continue
+            if _has_multiple_items(phrase):
+                return ambiguous()
             entity = _entity(
                 preprocessed,
                 kind=EntityKind.SHEET,
@@ -504,7 +603,7 @@ def _detect_sheet(
                 strip_quotes=True,
             )
             if entity is not None:
-                candidates.append(entity)
+                unlabelled.append(entity)
                 all_spans.append((start, end))
 
     for match in _GENERIC_SHEET_PATTERN.finditer(preprocessed.normalized):
@@ -515,16 +614,12 @@ def _detect_sheet(
             _SHEET_TRAILING_STOP_WORDS,
         )
         if not phrase or any(
-            _overlaps(start, end, explicit_start, explicit_end)
-            for explicit_start, explicit_end in all_spans
+            _overlaps(start, end, used_start, used_end)
+            for used_start, used_end in (*all_spans, *role_spans)
         ):
             continue
         if _has_multiple_items(phrase):
-            warnings.append(
-                "ambiguous-lookup-evidence: multiple worksheets were "
-                "requested; no worksheet was selected."
-            )
-            return None, all_spans
+            return ambiguous()
         entity = _entity(
             preprocessed,
             kind=EntityKind.SHEET,
@@ -535,19 +630,55 @@ def _detect_sheet(
             strip_quotes=True,
         )
         if entity is not None:
-            candidates.append(entity)
+            unlabelled.append(entity)
             all_spans.append((start, end))
 
-    distinct = _distinct(
-        [entity.value for entity in candidates if isinstance(entity.value, str)]
-    )
-    if len(distinct) > 1:
-        warnings.append(
-            "ambiguous-lookup-evidence: multiple worksheets were "
-            "requested; no worksheet was selected."
+    def distinct_values(items: list[DetectedEntity]) -> list[str]:
+        return _distinct(
+            [item.value for item in items if isinstance(item.value, str)]
         )
-        return None, all_spans
-    return (candidates[0] if candidates else None), all_spans
+
+    if len(distinct_values(source_candidates)) > 1:
+        return ambiguous()
+    if len(distinct_values(context_candidates)) > 1:
+        return ambiguous()
+
+    source = source_candidates[0] if source_candidates else None
+    context = context_candidates[0] if context_candidates else None
+
+    if source is not None and context is not None:
+        if unlabelled:
+            return ambiguous()
+    elif source is not None:
+        if len(unlabelled) == 1:
+            context = unlabelled[0]
+        elif unlabelled:
+            return ambiguous()
+    elif context is not None:
+        if len(unlabelled) == 1:
+            source = unlabelled[0]
+        elif unlabelled:
+            return ambiguous()
+    else:
+        if len(unlabelled) == 1:
+            source = unlabelled[0]
+        elif unlabelled:
+            return ambiguous()
+
+    if (
+        source is not None
+        and context is not None
+        and isinstance(source.value, str)
+        and isinstance(context.value, str)
+        and source.value.casefold() == context.value.casefold()
+    ):
+        context = None
+    return _SheetParse(
+        source=source,
+        context=context,
+        spans=tuple(all_spans),
+        role_spans=tuple(role_spans),
+    )
 
 
 def _detect_value(preprocessed: PreprocessedQuery, warnings: list[str]) -> ScalarLiteral:
@@ -601,8 +732,10 @@ def parse_lookup_evidence(preprocessed: PreprocessedQuery) -> LookupParseResult:
 
     warnings: list[str] = []
     mode = _detect_mode(preprocessed.normalized, warnings)
-    sheet, sheet_spans = _detect_sheet(preprocessed, warnings)
-    return_field = _detect_return_field(preprocessed, warnings)
+    sheets = _detect_sheet(preprocessed, warnings)
+    sheet_spans = list(sheets.spans)
+    blocked_spans = sheet_spans + list(sheets.role_spans)
+    return_field = _detect_return_field(preprocessed, warnings, blocked_spans)
     key_field = _detect_key_field(preprocessed, sheet_spans, warnings)
     lookup_value = _detect_value(preprocessed, warnings)
 
@@ -642,7 +775,8 @@ def parse_lookup_evidence(preprocessed: PreprocessedQuery) -> LookupParseResult:
         lookup_value=lookup_value,
         lookup_field=key_field,
         return_field=return_field,
-        sheet=sheet,
+        sheet=sheets.source,
+        context_sheet=sheets.context,
         approximate=approximate,
         warnings=tuple(warnings),
     )

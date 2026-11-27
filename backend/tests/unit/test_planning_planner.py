@@ -70,6 +70,24 @@ def _lookup_schema():
     )
 
 
+def _cross_sheet_schema():
+    context = make_schema(
+        (
+            make_column("A", "employee id", ColumnType.NUMERIC, index=0),
+            make_column("B", "region", ColumnType.TEXT, index=1),
+        ),
+        sheet_name="Employees",
+    )
+    source = make_schema(
+        (
+            make_column("A", "employee id", ColumnType.NUMERIC, index=0),
+            make_column("B", "salary", ColumnType.NUMERIC, index=1),
+        ),
+        sheet_name="Payroll",
+    )
+    return context.model_copy(update={"sheets": context.sheets + source.sheets})
+
+
 def _lookup_result(
     query: str,
     *,
@@ -78,6 +96,7 @@ def _lookup_result(
     key: str = "employee id",
     return_field: str = "salary",
     sheet: str | None = "Employees",
+    context_sheet: str | None = None,
     approximate: bool = False,
     warnings: tuple[str, ...] = (),
     conditions: tuple = (),
@@ -99,6 +118,15 @@ def _lookup_result(
         sheet=(
             make_entity(sheet, kind=EntityKind.SHEET, value=sheet.casefold())
             if sheet is not None
+            else None
+        ),
+        context_sheet=(
+            make_entity(
+                context_sheet,
+                kind=EntityKind.SHEET,
+                value=context_sheet.casefold(),
+            )
+            if context_sheet is not None
             else None
         ),
         approximate=approximate,
@@ -514,6 +542,90 @@ def test_planner_builds_exact_scalar_lookup_for_all_methods(
     assert outcome.plan.nodes[2].kind is EmitKind.VALUE
     assert outcome.plan.nodes[2].source_node == "lookup1"
     assert "formula_text" not in serialize_plan(outcome.plan)
+
+
+@pytest.mark.parametrize(
+    ("method", "mode"),
+    [
+        (LookupMethod.VLOOKUP, LookupMode.VLOOKUP),
+        (LookupMethod.XLOOKUP, LookupMode.XLOOKUP),
+        (LookupMethod.INDEX_MATCH, LookupMode.INDEX_MATCH),
+    ],
+)
+def test_planner_builds_cross_sheet_exact_lookup_for_all_methods(
+    config: AppConfig,
+    method: LookupMethod,
+    mode: LookupMode,
+) -> None:
+    phase_two = config_with_phase(config, 2)
+    result = _lookup_result(
+        "lookup salary for 101",
+        mode=method,
+        sheet="Payroll",
+        context_sheet="Employees",
+    )
+
+    outcome = plan_operation(
+        make_decision(result), _cross_sheet_schema(), phase_two
+    )
+
+    assert outcome.status is PlanStatus.PLANNED
+    assert outcome.plan is not None
+    assert outcome.plan.nodes[0].sheet == "Employees"
+    assert outcome.plan.node_kinds() == (NodeKind.SCAN, NodeKind.LOOKUP, NodeKind.EMIT)
+    node = outcome.plan.nodes[1]
+    assert node.mode is mode
+    assert node.lookup_field.key == "Payroll!A"
+    assert node.return_field.key == "Payroll!B"
+    assert node.approximate is False
+    assert outcome.plan.nodes[2].kind is EmitKind.VALUE
+    assert outcome.plan.nodes[2].source_node == "lookup1"
+
+
+def test_context_sheet_without_lookup_source_is_rejected(config: AppConfig) -> None:
+    phase_two = config_with_phase(config, 2)
+    result = _lookup_result(
+        "vlookup salary for 101", sheet=None, context_sheet="Employees"
+    )
+
+    outcome = plan_operation(
+        make_decision(result), _cross_sheet_schema(), phase_two
+    )
+
+    _assert_rejected(outcome, PlanRejectionReason.MISSING_PARAMETER)
+    assert "lookup source sheet" in outcome.reasons[0]
+
+
+def test_unknown_cross_sheet_lookup_source_is_rejected(config: AppConfig) -> None:
+    phase_two = config_with_phase(config, 2)
+    result = _lookup_result(
+        "vlookup salary for 101", sheet="Ghost", context_sheet="Employees"
+    )
+
+    outcome = plan_operation(
+        make_decision(result), _cross_sheet_schema(), phase_two
+    )
+
+    _assert_rejected(outcome, PlanRejectionReason.UNRESOLVED_FIELD)
+
+
+def test_cross_sheet_lookup_fields_must_belong_to_source_sheet(
+    config: AppConfig,
+) -> None:
+    phase_two = config_with_phase(config, 2)
+    result = _lookup_result(
+        "vlookup region for 101",
+        key="region",
+        return_field="salary",
+        sheet="Payroll",
+        context_sheet="Employees",
+    )
+
+    outcome = plan_operation(
+        make_decision(result), _cross_sheet_schema(), phase_two
+    )
+
+    _assert_rejected(outcome, PlanRejectionReason.UNRESOLVED_FIELD)
 
 
 def test_lookup_is_phase_gated_at_default_phase(config: AppConfig) -> None:

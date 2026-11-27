@@ -176,7 +176,7 @@ responses rather than degraded behaviour:
 * Native PivotTables, slicers, timelines and pivot refresh (Phase 4 emits
   static summary tables plus a `PivotRecipe`).
 * Chart creation before Phase 3.
-* Cross-sheet lookups and joins before Phase 2.
+* Approximate and table-returning lookups remain unsupported.
 * Any LLM call, cloud service or network request.
 * Recalculation of the workbook by the backend.
 * Preserving digital signatures across a write.

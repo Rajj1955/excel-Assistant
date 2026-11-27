@@ -222,8 +222,10 @@ result.warnings     # ()
 * Unsupported aggregates such as `median` return `Intent.UNKNOWN` plus an
   `unsupported-aggregate` warning; they are never mapped to an approved
   aggregate.
-* Future-phase intents (lookup, chart, pivot) are recognised now and rejected
-  later by `UnsupportedOperationError`.
+* Lookup is a Phase 2 intent. Lookups support exact scalar `VLOOKUP`,
+  `XLOOKUP` and `INDEX-MATCH`, including cross-sheet lookup sources. Chart and
+  pivot intents are recognised now and rejected later by
+  `UnsupportedOperationError`.
 
 `interpret_query` remains rules-only in every step. Step 5 wraps its output with
 a deterministic confidence decision; see below.
@@ -349,10 +351,11 @@ else:
 The planner resolves fields only from existing NLU entities and workbook
 metadata. Ambiguous ties, low-confidence entities, missing filter values, missing
 sort targets and missing formula-write targets are rejected. The independent
-`validate_plan()` gate checks node order, reachability, single-sheet scope, bounded
-A1 ranges, field/header identity, literal types, operator compatibility, terminal
-nodes, phase scope and canonical shape; it never repairs an invalid plan. It
-issues an opaque `ValidatedPlan`, and deserialization must pass through the same
+`validate_plan()` gate checks node order, reachability, role-scoped sheet
+access, bounded A1 ranges, field/header identity, literal types, operator
+compatibility, terminal nodes, phase scope and canonical shape; it never repairs
+an invalid plan. It issues an opaque `ValidatedPlan`, and deserialization must
+pass through the same
 gate. Execution accepts only that token via `require_validated_plan()` plus
 `require_validation_issued_plan()`; raw `OperationPlan` objects and unproven
 tokens are rejected. See [`docs/CHECKPOINT_F.md`](docs/CHECKPOINT_F.md)
@@ -491,6 +494,12 @@ All values are configurable via environment variables:
 | **3** | Chart generation and formatting |
 | **4** | Pivot-style analysis as static summary tables plus a `PivotRecipe` (native PivotTables deferred to an optional Phase 4b) |
 | **9** | Streamlit frontend |
+
+Phase 2 is being delivered in checkpoints. Checkpoint A implements exact scalar
+single-sheet and cross-sheet lookups. Cross-sheet lookups resolve a context
+worksheet and a lookup source worksheet independently, preserve exact scalar
+semantics and generate sheet-qualified formulas with unchanged single-sheet
+plan IDs.
 
 ## Guarantees and limits
 

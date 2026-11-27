@@ -136,12 +136,23 @@ class _ScalarSignal(Exception):
 
 
 @dataclass
+class _SheetFrame:
+    """Cached cached-value view of one worksheet participating in a plan."""
+
+    frame: pd.DataFrame
+    labels: dict[str, str]
+    columns: dict[str, ColumnMeta]
+
+
+@dataclass
 class _State:
     schema: WorkbookSchema
     config: AppConfig
     frame: pd.DataFrame
+    scan_sheet: str
     labels: dict[str, str] = field(default_factory=dict)
     columns: dict[str, ColumnMeta] = field(default_factory=dict)
+    sheet_frames: dict[str, _SheetFrame] = field(default_factory=dict)
     node_values: dict[str, IndependentValue] = field(default_factory=dict)
     frames: dict[str, pd.DataFrame] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
@@ -174,10 +185,34 @@ def evaluate_plan(
         schema=schema,
         config=config,
         frame=frame,
+        scan_sheet=scan_node.sheet,
         labels=labels,
         columns=columns,
         warnings=list(warnings),
     )
+
+    secondary_sheets = {
+        node.lookup_field.sheet
+        for node in operation_plan.nodes
+        if isinstance(node, LookupNode)
+        and node.lookup_field.sheet.casefold() != scan_node.sheet.casefold()
+    }
+    for sheet in sorted(secondary_sheets, key=str.casefold):
+        secondary_frame, secondary_labels, secondary_columns, secondary_warnings = (
+            _build_scan_frame(
+                source,
+                schema,
+                ScanNode(id=f"lookup_source:{sheet}", sheet=sheet),
+            )
+        )
+        state.sheet_frames[sheet] = _SheetFrame(
+            frame=secondary_frame,
+            labels=secondary_labels,
+            columns=secondary_columns,
+        )
+        for warning in secondary_warnings:
+            if warning not in state.warnings:
+                state.warnings.append(warning)
 
     final_value: IndependentValue | None = None
     final_frame: pd.DataFrame | None = None
@@ -199,8 +234,7 @@ def evaluate_plan(
                 current = _source_frame(state, node.id, getattr(node, "source_node", None))
                 state.frames[node.id] = _sort_frame(state, node, current)
             elif isinstance(node, LookupNode):
-                current = _source_frame(state, node.id, None)
-                state.node_values[node.id] = _evaluate_lookup(state, node, current)
+                state.node_values[node.id] = _evaluate_lookup(state, node)
             elif isinstance(node, EmitNode):
                 source_id = node.source_node or state.previous_id
                 if source_id is None:
@@ -549,7 +583,6 @@ def _lookup_cell_matches(kind: str, literal: object, cell: object) -> bool:
 def _evaluate_lookup(
     state: _State,
     node: LookupNode,
-    frame: pd.DataFrame,
 ) -> IndependentValue:
     """Resolve an exact scalar lookup directly from worksheet values."""
 
@@ -559,8 +592,13 @@ def _evaluate_lookup(
             f"lookup node {node.id!r} requires approximate matching",
             node=node.id,
         )
-    lookup_column, lookup_label = _resolve_field(state, node.lookup_field, node.id)
-    _, return_label = _resolve_field(state, node.return_field, node.id)
+    frame, labels, columns = _lookup_frame(state, node)
+    lookup_column, lookup_label = _resolve_field_in(
+        node.lookup_field, node.id, labels, columns
+    )
+    _, return_label = _resolve_field_in(
+        node.return_field, node.id, labels, columns
+    )
     kind = _lookup_kind(node, lookup_column)
     literal = node.lookup_value
     matches = [
@@ -669,8 +707,13 @@ def _scalar_for(state: _State, node_id: str, source_id: str) -> IndependentValue
     return value
 
 
-def _resolve_field(state: _State, field: FieldRef, node_id: str) -> tuple[ColumnMeta, str]:
-    column = state.columns.get(field.key)
+def _resolve_field_in(
+    field: FieldRef,
+    node_id: str,
+    labels: Mapping[str, str],
+    columns: Mapping[str, ColumnMeta],
+) -> tuple[ColumnMeta, str]:
+    column = columns.get(field.key)
     if column is None:
         raise ExecutionError(
             f"node {node_id!r} references field {field.key!r}, which is not in the scan rectangle",
@@ -682,13 +725,33 @@ def _resolve_field(state: _State, field: FieldRef, node_id: str) -> tuple[Column
             f"{column.sheet!r}",
             details={"node": node_id, "field": field.key},
         )
-    label = state.labels.get(field.key)
+    label = labels.get(field.key)
     if label is None:  # pragma: no cover - labels mirror selected columns
         raise ExecutionError(
             f"field {field.key!r} has no column label",
             details={"node": node_id, "field": field.key},
         )
     return column, label
+
+
+def _resolve_field(state: _State, field: FieldRef, node_id: str) -> tuple[ColumnMeta, str]:
+    return _resolve_field_in(field, node_id, state.labels, state.columns)
+
+
+def _lookup_frame(
+    state: _State,
+    node: LookupNode,
+) -> tuple[pd.DataFrame, Mapping[str, str], Mapping[str, ColumnMeta]]:
+    sheet = node.lookup_field.sheet
+    if sheet.casefold() == state.scan_sheet.casefold():
+        return state.frame, state.labels, state.columns
+    secondary = state.sheet_frames.get(sheet)
+    if secondary is None:  # pragma: no cover - validated plans preload the sheet
+        raise ExecutionError(
+            f"lookup node {node.id!r} references unloaded sheet {sheet!r}",
+            details={"node": node.id, "sheet": sheet},
+        )
+    return secondary.frame, secondary.labels, secondary.columns
 
 
 def _filter_mask(state: _State, node: FilterNode, frame: pd.DataFrame) -> pd.Series:

@@ -57,6 +57,24 @@ def _lookup_schema() -> Any:
     )
 
 
+def _cross_sheet_lookup_schema() -> Any:
+    context = make_schema(
+        (
+            make_column("A", "employee id", ColumnType.NUMERIC, index=0),
+            make_column("B", "region", ColumnType.TEXT, index=1),
+        ),
+        sheet_name="Employees",
+    )
+    source = make_schema(
+        (
+            make_column("A", "employee id", ColumnType.NUMERIC, index=0),
+            make_column("B", "salary", ColumnType.NUMERIC, index=1),
+        ),
+        sheet_name="Payroll",
+    )
+    return context.model_copy(update={"sheets": context.sheets + source.sheets})
+
+
 def _plan(*nodes: Any, query: str = "test query") -> OperationPlan:
     return OperationPlan.from_nodes(nodes, query=query)
 
@@ -558,6 +576,7 @@ def _lookup_plan(
     lookup_field: FieldRef | None = None,
     return_field: FieldRef | None = None,
     emit_source: str = "lookup1",
+    scan_sheet: str = "Employees",
     extra_before_lookup: tuple[Any, ...] = (),
     extra_nodes: tuple[Any, ...] = (),
 ) -> OperationPlan:
@@ -571,7 +590,7 @@ def _lookup_plan(
         return_field=return_field,
     )
     nodes: tuple[Any, ...] = (
-        ScanNode(id="scan1", sheet="Employees"),
+        ScanNode(id="scan1", sheet=scan_sheet),
         *extra_before_lookup,
         lookup,
         EmitNode(id="emit1", kind=EmitKind.VALUE, source_node=emit_source),
@@ -659,29 +678,64 @@ def test_validation_allows_left_return_column_for_xlookup(config: AppConfig) -> 
     assert validated.plan is plan
 
 
-def test_validation_rejects_lookup_fields_outside_scan_sheet(
+def test_validation_accepts_lookup_fields_on_a_secondary_worksheet(
     config: AppConfig,
 ) -> None:
     phase_two = config_with_phase(config, 2)
-    other = make_schema(
-        (make_column("A", "manager", ColumnType.TEXT, index=0, sheet="Other"),),
-        sheet_name="Other",
-    )
-    base = make_schema(
-        (
-            make_column("A", "employee id", ColumnType.NUMERIC, index=0),
-            make_column("B", "salary", ColumnType.NUMERIC, index=1),
-        )
-    )
-    schema = base.model_copy(update={"sheets": base.sheets + other.sheets})
     plan = _lookup_plan(
-        return_field=FieldRef(key="Other!A", sheet="Other", header="manager"),
+        scan_sheet="Employees",
+        lookup_field=FieldRef(
+            key="Payroll!A", sheet="Payroll", header="employee id"
+        ),
+        return_field=FieldRef(key="Payroll!B", sheet="Payroll", header="salary"),
     )
 
-    error = _failure(plan, phase_two, schema)
+    validated = validate_plan(plan, phase_two, _cross_sheet_lookup_schema())
+
+    assert validated.plan is plan
+
+
+def test_validation_rejects_split_sheet_lookup_fields(config: AppConfig) -> None:
+    phase_two = config_with_phase(config, 2)
+    plan = _lookup_plan(
+        scan_sheet="Employees",
+        lookup_field=FieldRef(
+            key="Payroll!A", sheet="Payroll", header="employee id"
+        ),
+        return_field=FieldRef(key="Employees!B", sheet="Employees", header="region"),
+    )
+
+    error = _failure(plan, phase_two, _cross_sheet_lookup_schema())
 
     assert error.details["reason"] == PlanRejectionReason.INVALID_PLAN.value
-    assert "scan sheet" in error.message
+    assert "one lookup source worksheet" in error.message
+
+
+def test_validation_keeps_cross_sheet_filter_fields_rejected(
+    config: AppConfig,
+) -> None:
+    phase_two = config_with_phase(config, 2)
+    plan = _plan(
+        ScanNode(id="scan1", sheet="Employees"),
+        FilterNode(
+            id="filter1",
+            conditions=(
+                Condition(
+                    field=FieldRef(
+                        key="Payroll!B", sheet="Payroll", header="salary"
+                    ),
+                    operator=ComparisonOperator.EQ,
+                    value=100,
+                ),
+            ),
+        ),
+        EmitNode(id="emit1", kind=EmitKind.TABLE, source_node="filter1"),
+    )
+
+    error = _failure(plan, phase_two, _cross_sheet_lookup_schema())
+
+    assert error.details["reason"] == PlanRejectionReason.INVALID_PLAN.value
+    assert "outside the permitted scope" in error.message
 
 
 @pytest.mark.parametrize(
