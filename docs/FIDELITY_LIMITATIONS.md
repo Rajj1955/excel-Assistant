@@ -148,6 +148,11 @@ bit-for-bit equality is not expected even for correct formulas.
   as text, never as a formula. This prevents formula injection from workbook
   content or user input.
 * Formula strings are required to start with `=` and are linted before writing.
+* In the legacy compatibility profile, mask formulas that use nested `IFERROR`
+  inside `SUMPRODUCT` are written as single-cell array formulas. This preserves
+  elementwise evaluation in older Excel and makes the stored formula evaluate
+  the same through `.Formula` and `.Formula2` entry views. Modern formulas and
+  exact lookup guards are unchanged.
 * Control characters that Excel rejects are stripped from generated text and
   the removal is recorded.
 

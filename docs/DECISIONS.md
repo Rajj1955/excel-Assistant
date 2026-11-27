@@ -215,7 +215,10 @@ unsupported message.
 older target would produce `#NAME?`.
 
 **Consequence.** The profile is part of the generation input, and the formula
-explanation records which profile was used.
+explanation records which profile was used. Eligible legacy `SUMPRODUCT` mask
+formulas also carry `requires_legacy_array_entry`; the writer uses that flag to
+store a single-cell array formula so legacy Excel evaluates the mask
+elementwise instead of through implicit intersection.
 
 ---
 

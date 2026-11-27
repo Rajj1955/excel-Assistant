@@ -75,6 +75,9 @@ class FormulaSpec(BaseModel):
     explanation: str = ""
     functions_used: tuple[str, ...] = ()
     compatibility: FormulaCompatibility = FormulaCompatibility.MODERN
+    #: Legacy SUMPRODUCT masks require CSE-style array entry to avoid implicit
+    #: intersection. The writer is the only component that consumes this flag.
+    requires_legacy_array_entry: bool = False
 
     @field_validator("formula")
     @classmethod

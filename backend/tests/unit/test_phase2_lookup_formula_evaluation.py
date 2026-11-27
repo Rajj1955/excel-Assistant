@@ -310,6 +310,7 @@ def test_all_modes_generate_exact_linted_formulas(
     assert "NA()" in spec.formula
     assert '=""' in spec.formula
     assert spec.compatibility is FormulaCompatibility.MODERN
+    assert spec.requires_legacy_array_entry is False
     assert spec.target_cell is None
 
 
@@ -398,6 +399,7 @@ def test_xlookup_is_gated_for_legacy_profile(
         assert "XLOOKUP" not in spec.formula
         assert "IFERROR(" not in spec.formula
         assert spec.compatibility is FormulaCompatibility.LEGACY
+        assert spec.requires_legacy_array_entry is False
 
 
 def test_formula_rejects_approximate_lookup_directly(

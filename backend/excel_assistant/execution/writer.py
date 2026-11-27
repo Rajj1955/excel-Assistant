@@ -27,6 +27,7 @@ from openpyxl import load_workbook
 from openpyxl.utils.exceptions import InvalidFileException
 from openpyxl.workbook.properties import CalcProperties
 from openpyxl.workbook.workbook import Workbook
+from openpyxl.worksheet.formula import ArrayFormula
 
 from excel_assistant.config import AppConfig
 from excel_assistant.enums import WritePolicy
@@ -347,7 +348,13 @@ def _write_formula(
             "generated formula does not start with '='",
             details={"formula": formula.formula},
         )
-    worksheet[target] = formula.formula
+    if formula.requires_legacy_array_entry:
+        # Legacy Excel needs the CSE marker to array-evaluate nested IFERROR
+        # masks. Keep the generated formula text unchanged; only the storage
+        # form differs. ArrayFormula.text retains the leading '='.
+        worksheet[target] = ArrayFormula(ref=target, text=formula.formula)
+    else:
+        worksheet[target] = formula.formula
     return True
 
 

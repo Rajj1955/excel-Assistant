@@ -1485,6 +1485,7 @@ def generate_formula(
         return None
 
     context = _FormulaContext(shape, schema, reference_values)
+    uses_array_mask = False
 
     used: list[str] = []
 
@@ -1572,6 +1573,7 @@ def generate_formula(
                 formula = "=(" + "+".join(calls) + ")"
             filter_note = f"{len(leaves)} AND filter condition(s)"
         else:
+            uses_array_mask = True
             if aggregate_function in (
                 AggregateFunction.MIN,
                 AggregateFunction.MAX,
@@ -1645,6 +1647,9 @@ def generate_formula(
         explanation=explanation,
         functions_used=functions_used,
         compatibility=profile,
+        requires_legacy_array_entry=(
+            uses_array_mask and profile is FormulaCompatibility.LEGACY
+        ),
     )
 
 

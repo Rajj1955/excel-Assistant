@@ -597,6 +597,116 @@ def test_legacy_profile_allows_plain_functions(config: AppConfig) -> None:
     assert "compatibility profile: legacy" in spec.explanation
 
 
+def _mask_shape_nodes(shape: str) -> tuple[object, ...]:
+    """Build validated-plan nodes that force the SUMPRODUCT mask path."""
+
+    if shape == "or":
+        tree = _group(
+            LOGICAL_OR,
+            (
+                _condition("B", ComparisonOperator.EQ, "West"),
+                _condition("B", ComparisonOperator.EQ, "East"),
+            ),
+        )
+        return _aggregate_nodes(AggregateFunction.SUM, _field("A"), tree=tree)
+    if shape == "in":
+        return _aggregate_nodes(
+            AggregateFunction.COUNT,
+            _field("A"),
+            conditions=(
+                _condition(
+                    "B",
+                    ComparisonOperator.IN,
+                    values=("West", "East", "South"),
+                ),
+            ),
+        )
+    if shape == "not_in":
+        return _aggregate_nodes(
+            AggregateFunction.COUNT,
+            _field("A"),
+            conditions=(
+                _condition(
+                    "B",
+                    ComparisonOperator.NOT_IN,
+                    values=("West", "East"),
+                ),
+            ),
+        )
+    if shape == "negated":
+        tree = _group(
+            LOGICAL_AND,
+            (_condition("A", ComparisonOperator.GT, 100),),
+            negated=True,
+        )
+        return _aggregate_nodes(AggregateFunction.SUM, _field("A"), tree=tree)
+    if shape == "between":
+        return _aggregate_nodes(
+            AggregateFunction.COUNT,
+            _field("A"),
+            conditions=(
+                _condition(
+                    "A",
+                    ComparisonOperator.BETWEEN,
+                    10,
+                    upper_value=100,
+                ),
+            ),
+        )
+    if shape == "neq":
+        return _aggregate_nodes(
+            AggregateFunction.COUNT,
+            _field("A"),
+            conditions=(_condition("B", ComparisonOperator.NEQ, "West"),),
+        )
+    if shape == "text":
+        return _aggregate_nodes(
+            AggregateFunction.COUNT,
+            _field("A"),
+            conditions=(_condition("B", ComparisonOperator.EQ, "west"),),
+        )
+    raise AssertionError(f"unknown mask shape: {shape}")
+
+
+@pytest.mark.parametrize(
+    "shape",
+    ("or", "in", "not_in", "negated", "between", "neq", "text"),
+)
+def test_legacy_sumproduct_masks_require_array_entry(
+    shape: str, config: AppConfig
+) -> None:
+    spec = _generate(_mask_shape_nodes(shape), _legacy(config), make_schema())
+    assert spec is not None
+    assert "SUMPRODUCT(" in spec.formula
+    assert "IFERROR(" in spec.formula
+    assert spec.compatibility is FormulaCompatibility.LEGACY
+    assert spec.requires_legacy_array_entry is True
+
+
+def test_modern_mask_formula_does_not_require_array_entry(config: AppConfig) -> None:
+    spec = _generate(_mask_shape_nodes("or"), config, make_schema())
+    assert spec is not None
+    assert "SUMPRODUCT(" in spec.formula
+    assert spec.compatibility is FormulaCompatibility.MODERN
+    assert spec.requires_legacy_array_entry is False
+
+
+def test_legacy_ifs_formula_does_not_require_array_entry(config: AppConfig) -> None:
+    spec = _generate(
+        _aggregate_nodes(
+            AggregateFunction.SUM,
+            _field("A"),
+            conditions=(_condition("B", ComparisonOperator.EQ, "West"),),
+        ),
+        _legacy(config),
+        make_schema(),
+    )
+    assert spec is not None
+    assert spec.formula.startswith("=SUMIFS(")
+    assert spec.compatibility is FormulaCompatibility.LEGACY
+    assert spec.requires_legacy_array_entry is False
+
+
 def test_raw_operation_plan_is_rejected(config: AppConfig) -> None:
     schema = make_schema()
     raw = OperationPlan.from_nodes(

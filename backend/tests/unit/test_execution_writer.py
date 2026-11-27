@@ -7,9 +7,10 @@ from pathlib import Path
 
 import pytest
 from openpyxl import Workbook, load_workbook
+from openpyxl.worksheet.formula import ArrayFormula
 
 from excel_assistant.config import AppConfig
-from excel_assistant.enums import WritePolicy
+from excel_assistant.enums import FormulaCompatibility, WritePolicy
 from excel_assistant.errors import WorkbookLockedError, WorkbookStructureError
 from excel_assistant.execution.writer import (
     resolve_output_path,
@@ -92,6 +93,70 @@ def test_copy_only_writes_formula_audit_and_recalc_without_touching_source(
         assert results["D2"].value == "plan-test"
         assert results["I2"].value == "=SUM(A2:A3)"
         assert results["J2"].value == "30"
+    finally:
+        written.close()
+
+
+def test_flagged_legacy_formula_is_written_as_array_formula(
+    config: AppConfig, tmp_path: Path
+) -> None:
+    source = _make_source(tmp_path / "book.xlsx")
+    formula = FormulaSpec(
+        formula="=SUMPRODUCT(IFERROR('Employees'!A2:A3>0,0))",
+        target_sheet="Employees",
+        target_cell="B2",
+        explanation="legacy mask",
+        functions_used=("SUMPRODUCT", "IFERROR"),
+        compatibility=FormulaCompatibility.LEGACY,
+        requires_legacy_array_entry=True,
+    )
+
+    outcome = write_execution_result(
+        source,
+        _audit(formula=formula.formula),
+        config=config,
+        formula=formula,
+        value=IndependentValue(value=30),
+    )
+
+    assert outcome.formula_written is True
+    written = load_workbook(outcome.output_path, data_only=False)
+    try:
+        cell = written["Employees"]["B2"]
+        assert isinstance(cell.value, ArrayFormula)
+        assert cell.value.ref == "B2"
+        assert cell.value.text == formula.formula
+        results = written["Assistant Results"]
+        assert results["I2"].value == formula.formula
+    finally:
+        written.close()
+
+
+def test_unflagged_legacy_formula_remains_a_plain_formula(
+    config: AppConfig, tmp_path: Path
+) -> None:
+    source = _make_source(tmp_path / "book.xlsx")
+    formula = FormulaSpec(
+        formula="=SUM(A2:A3)",
+        target_sheet="Employees",
+        target_cell="B2",
+        explanation="legacy plain aggregate",
+        functions_used=("SUM",),
+        compatibility=FormulaCompatibility.LEGACY,
+        requires_legacy_array_entry=False,
+    )
+
+    outcome = write_execution_result(
+        source,
+        _audit(formula=formula.formula),
+        config=config,
+        formula=formula,
+        value=IndependentValue(value=30),
+    )
+
+    written = load_workbook(outcome.output_path, data_only=False)
+    try:
+        assert written["Employees"]["B2"].value == formula.formula
     finally:
         written.close()
 

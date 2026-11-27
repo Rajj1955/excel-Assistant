@@ -5,7 +5,12 @@ from __future__ import annotations
 import pytest
 from pydantic import ValidationError
 
-from excel_assistant.enums import EngineTag, RecalcState, WritePolicy
+from excel_assistant.enums import (
+    EngineTag,
+    FormulaCompatibility,
+    RecalcState,
+    WritePolicy,
+)
 from excel_assistant.schemas.execution import (
     AuditEntry,
     ExecutionResult,
@@ -35,6 +40,19 @@ def test_formula_spec_requires_excel_prefix() -> None:
         functions_used=("SUM",),
     )
     assert spec.formula.startswith("=")
+
+
+def test_formula_spec_array_entry_flag_defaults_to_false() -> None:
+    spec = FormulaSpec(formula="=SUM(A1:A2)", target_sheet="Results")
+    assert spec.requires_legacy_array_entry is False
+
+    flagged = FormulaSpec(
+        formula="=SUM(A1:A2)",
+        target_sheet="Results",
+        compatibility=FormulaCompatibility.LEGACY,
+        requires_legacy_array_entry=True,
+    )
+    assert flagged.requires_legacy_array_entry is True
 
 
 def test_formula_target_cell_validation() -> None:
