@@ -21,6 +21,10 @@ from excel_assistant.schemas.nlu import (
     EntityKind,
     Intent,
     NLUResult,
+    OutputMode,
+    PivotSpec,
+    PivotTotalsSpec,
+    PivotValueSpec,
     SortDirection,
     SortSpec,
 )
@@ -170,6 +174,44 @@ def make_chart_result(
         raw_query=query,
         warnings=warnings,
     ).model_copy(update={"chart": spec})
+
+
+def make_pivot_result(
+    query: str = "pivot sum of salary by department",
+    *,
+    rows: tuple[str, ...] = ("department",),
+    columns: tuple[str, ...] = (),
+    values: tuple[tuple[str, AggregateFunction | None], ...] = (
+        ("salary", AggregateFunction.SUM),
+    ),
+    filters: tuple[ConditionSpec, ...] = (),
+    totals: PivotTotalsSpec | None = None,
+    output_mode: OutputMode | None = None,
+    warnings: tuple[str, ...] = (),
+    aggregate_function: AggregateFunction | None = None,
+) -> NLUResult:
+    """Build rules-shaped Phase 4 pivot evidence for planner tests."""
+
+    spec = PivotSpec(
+        rows=tuple(make_entity(item) for item in rows),
+        columns=tuple(make_entity(item) for item in columns),
+        values=tuple(
+            PivotValueSpec(field=make_entity(field), function=function)
+            for field, function in values
+        ),
+        filters=filters,
+        totals=totals or PivotTotalsSpec(),
+        output_mode=output_mode,
+        warnings=warnings,
+    )
+    result = make_result(
+        Intent.PIVOT_SUMMARY,
+        raw_query=query,
+        aggregate_function=aggregate_function,
+        conditions=filters,
+        warnings=warnings,
+    )
+    return result.model_copy(update={"pivot": spec})
 
 
 def make_report() -> ConfidenceReport:

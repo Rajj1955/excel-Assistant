@@ -414,7 +414,7 @@ def test_validation_rejects_cross_sheet_fields_for_new_chart_type(
     assert _reason(exc.value) is PlanRejectionReason.INVALID_PLAN
 
 
-def test_validation_keeps_pivot_blocked_at_phase_four(config: AppConfig) -> None:
+def test_validation_gates_pivot_until_phase_four(config: AppConfig) -> None:
     nodes = (
         ScanNode(id="scan1", sheet="Employees"),
         PivotNode(
@@ -429,8 +429,12 @@ def test_validation_keeps_pivot_blocked_at_phase_four(config: AppConfig) -> None
         ),
     )
     plan = OperationPlan.from_nodes(nodes, query="pivot salary by department")
+    schema = make_schema()
 
     with pytest.raises(PlanningError) as exc:
-        validate_plan(plan, config_with_phase(config, 4), make_schema())
+        validate_plan(plan, config_with_phase(config, 3), schema)
 
     assert _reason(exc.value) is PlanRejectionReason.PHASE_GATED
+
+    validated = validate_plan(plan, config_with_phase(config, 4), schema)
+    assert validated.plan.nodes[-1] == nodes[-1]

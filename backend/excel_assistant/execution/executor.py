@@ -18,7 +18,7 @@ import numpy as np
 import pandas as pd
 
 from excel_assistant.config import AppConfig
-from excel_assistant.enums import WritePolicy
+from excel_assistant.enums import OutputMode, WritePolicy
 from excel_assistant.errors import (
     ExcelAssistantError,
     ExecutionError,
@@ -29,7 +29,11 @@ from excel_assistant.execution.preflight import (
     scan_fidelity,
     scan_source_integrity,
 )
-from excel_assistant.execution.writer import resolve_output_path, write_execution_result
+from excel_assistant.execution.writer import (
+    resolve_output_path,
+    resolve_pivot_recipe_path,
+    write_execution_result,
+)
 from excel_assistant.formula.functions import FunctionRegistry
 from excel_assistant.formula.generator import generate_formula, lint_formula
 from excel_assistant.schemas.execution import (
@@ -41,6 +45,9 @@ from excel_assistant.schemas.execution import (
     FidelityReport,
     FormulaSpec,
     IndependentValue,
+    PivotArtifact,
+    PivotData,
+    PivotRecipe,
     SourceIntegrityReport,
     TableResult,
     Tolerance,
@@ -53,7 +60,13 @@ from excel_assistant.schemas.planning import (
     require_validated_plan,
     validated_plan_from_outcome,
 )
-from excel_assistant.schemas.plan import ChartNode, ChartType, canonical_digest
+from excel_assistant.planning.a1 import parse_a1_cell
+from excel_assistant.schemas.plan import (
+    ChartNode,
+    ChartType,
+    PivotNode,
+    canonical_digest,
+)
 from excel_assistant.schemas.workbook import WorkbookSchema
 from excel_assistant.workbook.source import WorkbookSource, open_workbook_source
 
@@ -231,11 +244,30 @@ def execute_validated_plan_detailed(
         is_chart_plan = any(
             isinstance(node, ChartNode) for node in validated.plan.nodes
         )
+        is_pivot_plan = any(
+            isinstance(node, PivotNode) for node in validated.plan.nodes
+        )
         chart_data = evaluation.chart
+        pivot_data = evaluation.pivot
         if is_chart_plan and chart_data is None:  # pragma: no cover - guarded by validation
             raise ExecutionError(
                 "a validated chart plan produced no chart data",
                 details={"plan_id": validated.plan_id},
+            )
+        if is_pivot_plan and pivot_data is None:  # pragma: no cover - guarded by validation
+            raise ExecutionError(
+                "a validated pivot plan produced no static summary data",
+                details={"plan_id": validated.plan_id},
+            )
+        if is_pivot_plan and pivot_data is not None and (
+            pivot_data.output_mode is not OutputMode.SUMMARY_TABLE
+        ):
+            raise ExecutionError(
+                "recipe-only pivot output is not supported",
+                details={
+                    "plan_id": validated.plan_id,
+                    "output_mode": pivot_data.output_mode.value,
+                },
             )
         if (
             chart_data is not None
@@ -252,10 +284,10 @@ def execute_validated_plan_detailed(
 
         formula = None
         validation = None
-        if is_chart_plan:
-            # Static charts are written from independently evaluated cached
-            # values. They are not formula plans and never enter formula
-            # generation, linting or Excel recalculation validation.
+        if is_chart_plan or is_pivot_plan:
+            # Static charts and pivot summaries are written from independently
+            # evaluated cached values. They are not formula plans and never
+            # enter formula generation, linting or recalculation validation.
             pass
         else:
             refs = dict(reference_values or {})
@@ -296,6 +328,27 @@ def execute_validated_plan_detailed(
             independent_value=evaluation.value,
             warnings=warnings,
         )
+        pivot_recipe: PivotRecipe | None = None
+        pivot_artifact: PivotArtifact | None = None
+        if is_pivot_plan and pivot_data is not None:
+            recipe_path = resolve_pivot_recipe_path(output_path, config)
+            pivot_recipe = _pivot_recipe(
+                pivot_data,
+                plan_hash=validated.plan_hash,
+                source_hash=source.sha256,
+            )
+            pivot_artifact = PivotArtifact(
+                sheet_name=config.write.pivot_sheet_name,
+                anchor_cell=parse_a1_cell(
+                    config.write.pivot_anchor_cell, node_id="write.pivot_anchor_cell"
+                ),
+                recipe=pivot_recipe,
+                row_count=pivot_data.row_count,
+                column_count=pivot_data.column_count,
+                cell_count=pivot_data.cell_count,
+                recipe_path=str(recipe_path),
+            )
+
         written = write_execution_result(
             source.path,
             audit,
@@ -305,6 +358,8 @@ def execute_validated_plan_detailed(
             value=evaluation.value,
             table=table,
             chart=chart_data,
+            pivot_data=pivot_data,
+            pivot_artifact=pivot_artifact,
             output_path=output_path,
             expected_workbook_hash=source.sha256,
             expected_workbook_id=source.workbook_id,
@@ -322,12 +377,14 @@ def execute_validated_plan_detailed(
                 table,
                 written.formula_written,
                 chart_artifact,
+                pivot_artifact,
             ),
             formula=formula,
             formula_written=written.formula_written,
             value=evaluation.value,
             table=table,
             chart=chart_artifact,
+            pivot=pivot_artifact,
             output_path=str(written.output_path),
             write_policy=chosen,
             audit=audit,
@@ -548,6 +605,29 @@ def _table_from_frame(frame: Any | None) -> TableResult | None:
     )
 
 
+def _pivot_recipe(
+    pivot: PivotData,
+    *,
+    plan_hash: str,
+    source_hash: str,
+) -> PivotRecipe:
+    """Build the versioned replay description for an evaluated summary."""
+
+    return PivotRecipe(
+        source_sheet=pivot.source_sheet,
+        source_hash=source_hash,
+        plan_hash=plan_hash,
+        data_hash=pivot.content_hash,
+        row_fields=pivot.row_fields,
+        column_fields=pivot.column_fields,
+        value_fields=pivot.value_fields,
+        filters=pivot.filters,
+        totals=pivot.totals,
+        output_mode=pivot.output_mode,
+        cell_count=pivot.cell_count,
+    )
+
+
 def _chart_artifact(
     chart: ChartData,
     config: AppConfig,
@@ -573,11 +653,17 @@ def _success_message(
     table: TableResult | None,
     formula_written: bool,
     chart: ChartArtifact | None = None,
+    pivot: PivotArtifact | None = None,
 ) -> str:
     if value.error is not None:
         return f"Execution completed with independent error {value.error}"
     if value.is_nan:
         return "Execution completed with an undefined independent value"
+    if pivot is not None:
+        return (
+            f"Static summary table written with {pivot.row_count} row(s), "
+            f"{pivot.column_count} column(s) and a versioned pivot recipe"
+        )
     if chart is not None:
         return (
             f"Static {chart.chart_type.value} chart written with "

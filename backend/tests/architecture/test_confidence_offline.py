@@ -22,7 +22,9 @@ OFFLINE_VARS = {
 }
 
 
-def _run(code: str, *, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+def _run(
+    code: str, *, extra_env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
     env = {key: value for key, value in os.environ.items() if key not in OFFLINE_VARS}
     env["PYTHONPATH"] = str(BACKEND_ROOT)
     env["PYTHONIOENCODING"] = "utf-8"
@@ -228,6 +230,7 @@ def test_step5_does_not_modify_step4_interpretation_contracts() -> None:
         "lookup",
         "join",
         "chart",
+        "pivot",
         "resolutions",
         "traces",
         "layer",

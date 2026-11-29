@@ -14,6 +14,7 @@ from datetime import datetime
 from pydantic import BaseModel
 
 from excel_assistant.config import AppConfig
+from excel_assistant.enums import OutputMode
 from excel_assistant.errors import UnsupportedOperationError
 from excel_assistant.planning.a1 import parse_a1_cell, parse_a1_range
 from excel_assistant.planning.errors import planning_error
@@ -24,7 +25,7 @@ from excel_assistant.planning.types import (
     is_finite_number,
     parse_iso_date_literal,
 )
-from excel_assistant.schemas.nlu import ComparisonOperator
+from excel_assistant.schemas.nlu import AggregateFunction, ComparisonOperator
 from excel_assistant.schemas.plan import (
     NODE_PHASE,
     AggregateNode,
@@ -42,6 +43,7 @@ from excel_assistant.schemas.plan import (
     LookupNode,
     NodeKind,
     OperationPlan,
+    PivotNode,
     ScanNode,
     SortNode,
     WriteContent,
@@ -58,9 +60,9 @@ from excel_assistant.schemas.workbook import ColumnType, WorkbookSchema
 
 _SUPPORTED_SCHEMA_VERSIONS = frozenset({1})
 # Checkpoint 2 unlocks exact scalar lookups, Checkpoint B unlocks exact table
-# joins, and Phase 3 admits chart nodes only when the configured phase is 3 or
-# later. Native pivot nodes remain outside every supported phase.
-_UNSUPPORTED_NODE_KINDS = frozenset({NodeKind.PIVOT})
+# joins, Phase 3 admits chart nodes, and Phase 4 admits strict static pivot
+# nodes. Phase availability is enforced by ``validate_phase`` and the pivot's
+# own validator; no node kind is permanently outside the capability ladder.
 _PHASE_3_CHART_TYPES = frozenset(
     {
         ChartType.BAR,
@@ -73,6 +75,15 @@ _PHASE_3_CHART_TYPES = frozenset(
 )
 _SINGLE_VALUE_CHART_TYPES = frozenset(
     {ChartType.PIE, ChartType.DOUGHNUT}
+)
+_APPROVED_PIVOT_AGGREGATES = frozenset(
+    {
+        AggregateFunction.SUM,
+        AggregateFunction.COUNT,
+        AggregateFunction.AVERAGE,
+        AggregateFunction.MIN,
+        AggregateFunction.MAX,
+    }
 )
 _ORDERED_OPERATORS = frozenset(
     {
@@ -454,6 +465,184 @@ def _check_chart_node(
                 node=node.id,
                 field=field.key,
                 column_type=actual,
+            )
+
+
+def _check_pivot_shape(nodes: Sequence[BaseModel]) -> None:
+    """Require the exact Phase 4 ``Scan -> Pivot`` terminal shape."""
+
+    pivots = [node for node in nodes if isinstance(node, PivotNode)]
+    if not pivots:
+        return
+    if len(pivots) != 1:
+        raise _invalid(
+            f"a pivot plan has exactly one pivot node, got {len(pivots)}",
+            pivot_node_count=len(pivots),
+        )
+    if len(nodes) != 2:
+        raise _invalid(
+            "a pivot plan admits exactly one scan node and one pivot node; "
+            f"got {len(nodes)} nodes",
+            node_count=len(nodes),
+        )
+    scan, pivot = nodes
+    if not isinstance(scan, ScanNode):
+        raise _invalid("a pivot plan must start with a scan node")
+    if nodes[-1] is not pivot:
+        raise _invalid(
+            "a pivot node must be the terminal node of its plan",
+            node=pivot.id,
+        )
+
+
+def _check_pivot_node(
+    node: PivotNode,
+    config: AppConfig,
+    schema: WorkbookSchema,
+    *,
+    scan_sheet: str,
+) -> None:
+    """Validate a Phase 4 static pivot node without repairing its payload."""
+
+    if config.phase.current_phase < 4:
+        raise planning_error(
+            PlanRejectionReason.PHASE_GATED,
+            f"pivot node {node.id!r} requires phase 4; current phase is "
+            f"{config.phase.current_phase}",
+            node=node.id,
+            required_phase=4,
+            current_phase=config.phase.current_phase,
+        )
+    if node.output_mode is OutputMode.RECIPE_ONLY:
+        raise planning_error(
+            PlanRejectionReason.INVALID_VALUE,
+            "recipe-only pivot output is not supported; only summary_table "
+            "output is available",
+            node=node.id,
+            output_mode=node.output_mode.value,
+        )
+    if node.output_mode is not OutputMode.SUMMARY_TABLE:
+        raise planning_error(
+            PlanRejectionReason.INVALID_VALUE,
+            f"pivot output mode {node.output_mode!r} is not supported",
+            node=node.id,
+            output_mode=str(node.output_mode),
+        )
+    if not node.rows:
+        raise planning_error(
+            PlanRejectionReason.MISSING_PARAMETER,
+            f"pivot node {node.id!r} requires at least one row field",
+            node=node.id,
+            parameter="rows",
+        )
+    if not node.values:
+        raise planning_error(
+            PlanRejectionReason.MISSING_PARAMETER,
+            f"pivot node {node.id!r} requires at least one value field",
+            node=node.id,
+            parameter="values",
+        )
+
+    structural_fields = [
+        *node.rows,
+        *node.columns,
+        *(condition.field for condition in node.filters),
+    ]
+    fields = [
+        *structural_fields,
+        *(item.field for item in node.values),
+    ]
+    structural_keys = [field.key for field in structural_fields]
+    duplicates = sorted(
+        {key for key in structural_keys if structural_keys.count(key) > 1}
+    )
+    if duplicates:
+        raise planning_error(
+            PlanRejectionReason.AMBIGUOUS_FIELD,
+            f"pivot node {node.id!r} reuses a field in row, column or filter roles",
+            node=node.id,
+            duplicate_fields=duplicates,
+        )
+    assignments = [
+        f"{item.field.key}:{item.function.value}" for item in node.values
+    ]
+    duplicate_assignments = sorted(
+        {item for item in assignments if assignments.count(item) > 1}
+    )
+    if duplicate_assignments:
+        raise planning_error(
+            PlanRejectionReason.AMBIGUOUS_FIELD,
+            f"pivot node {node.id!r} repeats the same value aggregate",
+            node=node.id,
+            duplicate_assignments=duplicate_assignments,
+        )
+    aliases = [item.alias for item in node.values if item.alias is not None]
+    folded = [alias.casefold() for alias in aliases]
+    if len(folded) != len(set(folded)):
+        raise planning_error(
+            PlanRejectionReason.AMBIGUOUS_FIELD,
+            f"pivot node {node.id!r} has duplicate value aliases",
+            node=node.id,
+            aliases=aliases,
+        )
+
+    for field in fields:
+        column = _check_field_usable(field, schema, node_id=node.id)
+        if getattr(column, "sheet") != scan_sheet:
+            raise planning_error(
+                PlanRejectionReason.INVALID_PLAN,
+                f"pivot field {field.key!r} must belong to the scanned sheet",
+                node=node.id,
+                field=field.key,
+                scan_sheet=scan_sheet,
+            )
+
+    for item in node.values:
+        if item.function not in _APPROVED_PIVOT_AGGREGATES:
+            raise planning_error(
+                PlanRejectionReason.INVALID_OPERATOR,
+                f"pivot aggregate {item.function.value!r} is not approved",
+                node=node.id,
+                aggregate=item.function.value,
+            )
+        if item.function is AggregateFunction.COUNT:
+            continue
+        column = schema.column_by_key(item.field.key)
+        if column is None or getattr(column, "data_type") is not ColumnType.NUMERIC:
+            actual = None if column is None else getattr(column, "data_type").value
+            raise planning_error(
+                PlanRejectionReason.INVALID_FIELD_TYPE,
+                f"pivot aggregate {item.function.value!r} requires a numeric "
+                f"field, got {actual}",
+                node=node.id,
+                field=item.field.key,
+                column_type=actual,
+            )
+
+    for condition in node.filters:
+        if condition.reference_node is not None:
+            raise _invalid(
+                f"pivot filter in node {node.id!r} cannot reference an aggregate",
+                node=node.id,
+                field=condition.field.key,
+            )
+        _check_condition(
+            condition,
+            schema,
+            node_id=node.id,
+            earlier_nodes={},
+        )
+
+    for label, enabled in (
+        ("rows", node.totals.rows),
+        ("columns", node.totals.columns),
+        ("grand", node.totals.grand),
+    ):
+        if not isinstance(enabled, bool):
+            raise _invalid(
+                f"pivot totals {label!r} must be an explicit boolean",
+                node=node.id,
+                totals=label,
             )
 
 
@@ -990,6 +1179,7 @@ def validate_plan(
     _check_chart_shape(nodes)
     _check_lookup_shape(nodes)
     _check_join_shape(nodes)
+    _check_pivot_shape(nodes)
 
     if isinstance(nodes[-1], EmitNode) and nodes[-1].kind is EmitKind.FORMULA:
         raise _invalid("a formula emit must be followed by a write node")
@@ -1003,15 +1193,6 @@ def validate_plan(
             raise _invalid(f"duplicate node id {node.id!r}", node=node.id)
         seen.add(node.id)
         kind = NodeKind(node.node)
-        if kind in _UNSUPPORTED_NODE_KINDS:
-            raise planning_error(
-                PlanRejectionReason.PHASE_GATED,
-                f"node kind {kind.value!r} is not supported by the Step 6 "
-                "planner or validator",
-                operation=kind.value,
-                required_phase=NODE_PHASE[kind],
-                current_phase=config.phase.current_phase,
-            )
 
         source = getattr(node, "source_node", None)
         if source is not None and source not in earlier:
@@ -1041,6 +1222,10 @@ def validate_plan(
                 )
         elif isinstance(node, ChartNode):
             _check_chart_node(node, schema, scan_sheet=nodes[0].sheet)
+        elif isinstance(node, PivotNode):
+            _check_pivot_node(
+                node, config, schema, scan_sheet=nodes[0].sheet
+            )
         elif isinstance(node, LookupNode):
             _check_lookup_node(node, schema, scan_sheet=nodes[0].sheet)
         elif isinstance(node, JoinNode):
@@ -1133,7 +1318,7 @@ def validate_plan(
         else:  # pragma: no cover - future phase nodes are rejected above
             raise _invalid(f"unknown node type {kind.value!r}", node=node.id)
 
-        if isinstance(node, (WriteNode, ChartNode)) or (
+        if isinstance(node, (WriteNode, ChartNode, PivotNode)) or (
             isinstance(node, EmitNode) and node.kind is not EmitKind.FORMULA
         ):
             terminal_count += 1
@@ -1141,12 +1326,14 @@ def validate_plan(
         previous_id = node.id
 
     if terminal_count != 1:
-        raise _invalid("a valid plan has exactly one terminal emit, write or chart node")
-    if not isinstance(nodes[-1], (EmitNode, WriteNode, ChartNode)):
-        raise _invalid("a valid plan ends with an emit, write or chart node")
+        raise _invalid(
+            "a valid plan has exactly one terminal emit, write, chart or pivot node"
+        )
+    if not isinstance(nodes[-1], (EmitNode, WriteNode, ChartNode, PivotNode)):
+        raise _invalid("a valid plan ends with an emit, write, chart or pivot node")
 
     terminal = nodes[-1]
-    if isinstance(terminal, ChartNode):
+    if isinstance(terminal, (ChartNode, PivotNode)):
         pass
     elif isinstance(terminal, WriteNode):
         source = plan.node(str(terminal.source_node))

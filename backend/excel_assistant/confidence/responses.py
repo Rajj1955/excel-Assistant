@@ -71,7 +71,7 @@ def to_assistant_response(
         return response.model_copy(update={"warnings": decision.result.warnings})
 
     if decision.band is ConfidenceBand.UNSUPPORTED:
-        warning = next(
+        aggregate_warning = next(
             (
                 item
                 for item in decision.result.warnings
@@ -79,14 +79,23 @@ def to_assistant_response(
             ),
             None,
         )
-        operation = (
-            "unsupported-aggregate"
-            if warning is not None
-            else decision.result.intent.value
+        recipe_only_warning = next(
+            (
+                item
+                for item in decision.result.warnings
+                if item.startswith("unsupported-pivot-output-mode:")
+            ),
+            None,
         )
-        required_phase = 1 if warning is not None else intent_phase(
-            decision.result.intent
-        )
+        if recipe_only_warning is not None:
+            operation = "recipe-only-pivot"
+            required_phase = intent_phase(decision.result.intent)
+        elif aggregate_warning is not None:
+            operation = "unsupported-aggregate"
+            required_phase = 1
+        else:
+            operation = decision.result.intent.value
+            required_phase = intent_phase(decision.result.intent)
         error = UnsupportedOperationError(
             operation=operation,
             required_phase=required_phase,

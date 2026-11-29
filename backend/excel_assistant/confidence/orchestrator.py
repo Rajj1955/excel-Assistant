@@ -17,7 +17,7 @@ from __future__ import annotations
 from typing import Any, Protocol
 
 from excel_assistant.config import AppConfig, load_config
-from excel_assistant.enums import Decision
+from excel_assistant.enums import Decision, OutputMode
 from excel_assistant.errors import ModelArtifactError, ModelUnavailableError
 from excel_assistant.nlu import interpret_query
 from excel_assistant.schemas.confidence import (
@@ -41,6 +41,11 @@ _BLOCKING_WARNING_PREFIXES: tuple[str, ...] = (
     "intent-not-recognized:",
     "unsupported-aggregate:",
     "multiple-aggregate-functions:",
+    "unsupported-pivot-output-mode:",
+    "unsupported-pivot-aggregate:",
+    "ambiguous-pivot-evidence:",
+    "missing-pivot-row:",
+    "missing-pivot-value:",
 )
 
 # Step 3 evidence that must survive semantic fallback. These are narrower than
@@ -51,6 +56,11 @@ _EXECUTION_BLOCKER_PREFIXES: tuple[str, ...] = (
     "unresolved-filter-field:",
     "missing-value-filter:",
     "multiple-aggregate-functions:",
+    "unsupported-pivot-output-mode:",
+    "unsupported-pivot-aggregate:",
+    "ambiguous-pivot-evidence:",
+    "missing-pivot-row:",
+    "missing-pivot-value:",
 )
 
 # Checkpoint 1 lookup evidence is unresolved until every executable parameter is
@@ -89,6 +99,17 @@ _CHART_PARAMETER_WARNING_PREFIXES: tuple[str, ...] = (
     "unsupported-chart-type:",
     "missing-chart-category:",
     "missing-chart-value:",
+)
+
+# Static pivot evidence is executable only when rows, values and an explicit
+# aggregate for every value are present. Semantic intent alone cannot author a
+# pivot specification.
+_PIVOT_PARAMETER_WARNING_PREFIXES: tuple[str, ...] = (
+    "unsupported-pivot-output-mode:",
+    "unsupported-pivot-aggregate:",
+    "ambiguous-pivot-evidence:",
+    "missing-pivot-row:",
+    "missing-pivot-value:",
 )
 
 
@@ -198,6 +219,23 @@ def _params_sufficient(result: NLUResult, intent: Intent | None = None) -> bool:
         warnings = result.warnings + chart.warnings
         return not any(
             warning.startswith(_CHART_PARAMETER_WARNING_PREFIXES)
+            for warning in warnings
+        )
+    if target is Intent.PIVOT_SUMMARY:
+        pivot = result.pivot
+        if pivot is None:
+            return False
+        # Unstated output mode is intentionally defaulted to summary_table by
+        # the planner; only an explicitly unsupported mode blocks execution.
+        if pivot.output_mode is not None and pivot.output_mode is not OutputMode.SUMMARY_TABLE:
+            return False
+        if not pivot.rows or not pivot.values:
+            return False
+        if any(item.function is None for item in pivot.values):
+            return False
+        warnings = result.warnings + pivot.warnings
+        return not any(
+            warning.startswith(_PIVOT_PARAMETER_WARNING_PREFIXES)
             for warning in warnings
         )
     return False
@@ -312,6 +350,23 @@ class ConfidenceOrchestrator:
                 reasons=(
                     "unsupported-aggregate: no approved Phase 1 aggregate was "
                     "requested; a different aggregate was not substituted",
+                ),
+                intent_score=rule_confidence,
+                gap=rule_gap,
+                unresolved=True,
+                ambiguities=ambiguities,
+                parameters_sufficient=False,
+            )
+
+        if _has_warning(result, "unsupported-pivot-output-mode:"):
+            return self._build(
+                result=result,
+                decision=Decision.REJECT,
+                band=ConfidenceBand.UNSUPPORTED,
+                source=ConfidenceSource.RULES,
+                reasons=(
+                    "unsupported-pivot-output-mode: only summary_table pivot "
+                    "output is supported; recipe-only output was not selected",
                 ),
                 intent_score=rule_confidence,
                 gap=rule_gap,

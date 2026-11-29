@@ -388,10 +388,10 @@ _BARE_COMPARISON_VALUE: Final[re.Pattern[str]] = re.compile(
 #: They are preserved as field evidence plus an explicit warning.
 _MISSING_VALUE: Final[re.Pattern[str]] = re.compile(
     r"\b(?:with|having|have|has|had)\s+(?P<cue>no)\s+(?:a\s+|an\s+)?"
-    r"(?P<field>[a-z][a-z0-9_]*)"
+    r"(?!(?:grand|row|column|totals?)\b)(?P<field>[a-z][a-z0-9_]*)"
     r"|\b(?:employees?|rows?|records?|customers?|products?|items?|people|"
     r"staff|entries?)\s+(?P<cue2>without)\s+(?:a\s+|an\s+)?"
-    r"(?P<field2>[a-z][a-z0-9_]*)",
+    r"(?!(?:grand|row|column|totals?)\b)(?P<field2>[a-z][a-z0-9_]*)",
     re.IGNORECASE,
 )
 

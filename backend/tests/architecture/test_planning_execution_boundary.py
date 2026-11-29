@@ -67,18 +67,20 @@ def test_planner_and_execution_node_vocabulary_boundaries() -> None:
         }
     )
     phase_two_nodes = phase_one | {"LookupNode", "JoinNode"}
-    # Phase 3 deliberately admits ChartNode into the planner and independent
-    # evaluator. PivotNode remains outside every supported phase.
+    # Phase 3 admitted ChartNode; Checkpoint 4B adds PivotNode to the planner
+    # and independent evaluator. Both remain gated by their phase checks, and
+    # formula generation still supports only the Phase 1/2 vocabulary.
     chart_nodes = phase_two_nodes | {"ChartNode"}
+    phase_four_nodes = chart_nodes | {"PivotNode"}
     formula_nodes = phase_one | {"LookupNode"}
     later_nodes = frozenset({"PivotNode"})
 
-    assert _imported_plan_nodes(PLANNING_ROOT / "planner.py") == chart_nodes
-    assert _imported_plan_nodes(EXECUTION_ROOT / "evaluator.py") == chart_nodes
+    assert _imported_plan_nodes(PLANNING_ROOT / "planner.py") == phase_four_nodes
+    assert _imported_plan_nodes(EXECUTION_ROOT / "evaluator.py") == phase_four_nodes
     assert _imported_plan_nodes(FORMULA_ROOT / "generator.py") == formula_nodes
     assert {node.__name__ for node in _ALLOWED_NODES} == formula_nodes
     assert not phase_two_nodes & later_nodes
-    assert not chart_nodes & later_nodes
+    assert not formula_nodes & later_nodes
 
 
 def test_evaluator_never_reads_generated_formula_text() -> None:

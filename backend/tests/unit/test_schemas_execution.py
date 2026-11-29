@@ -8,6 +8,7 @@ from pydantic import ValidationError
 from excel_assistant.enums import (
     EngineTag,
     FormulaCompatibility,
+    OutputMode,
     RecalcState,
     WritePolicy,
 )
@@ -22,11 +23,20 @@ from excel_assistant.schemas.execution import (
     FidelityRisk,
     FormulaSpec,
     IndependentValue,
+    PivotArtifact,
+    PivotData,
+    PivotRecipe,
     SourceFormulaCell,
     SourceIntegrityReport,
     TableResult,
 )
-from excel_assistant.schemas.plan import ChartType
+from excel_assistant.schemas.nlu import AggregateFunction
+from excel_assistant.schemas.plan import (
+    ChartType,
+    FieldRef,
+    PivotTotals,
+    PivotValue,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -230,3 +240,145 @@ def test_chart_data_accepts_multi_series_area() -> None:
 def test_chart_data_rejects_scatter_even_with_valid_shape() -> None:
     with pytest.raises(ValidationError, match="Phase 3 supports only"):
         _chart_data(ChartType.SCATTER)
+
+
+def _pivot_data() -> PivotData:
+    return PivotData(
+        node_id="pivot1",
+        source_sheet="Employees",
+        row_fields=(
+            FieldRef(
+                key="Employees!C",
+                sheet="Employees",
+                header="department",
+            ),
+        ),
+        value_fields=(
+            PivotValue(
+                field=FieldRef(
+                    key="Employees!A",
+                    sheet="Employees",
+                    header="salary",
+                ),
+                function=AggregateFunction.SUM,
+                alias="total_salary",
+            ),
+        ),
+        totals=PivotTotals(rows=True, columns=False, grand=True),
+        headers=("department", "total_salary"),
+        cells=(("IT", 90), ("HR", 80)),
+    )
+
+
+def _pivot_recipe(data: PivotData) -> PivotRecipe:
+    return PivotRecipe(
+        source_sheet=data.source_sheet,
+        source_hash="a" * 64,
+        plan_hash="b" * 64,
+        data_hash=data.content_hash,
+        row_fields=data.row_fields,
+        column_fields=data.column_fields,
+        value_fields=data.value_fields,
+        totals=data.totals,
+        output_mode=data.output_mode,
+        cell_count=data.cell_count,
+    )
+
+
+def test_pivot_data_is_json_safe_and_content_hash_is_deterministic() -> None:
+    data = _pivot_data()
+    dumped = data.model_dump(mode="json")
+
+    assert data.row_count == 2
+    assert data.column_count == 2
+    assert data.cell_count == 4
+    assert dumped["cells"] == [["IT", 90], ["HR", 80]]
+    assert dumped["content_hash"] == data.content_hash
+    assert data.content_hash == _pivot_data().content_hash
+
+    invalid = dict(dumped)
+    invalid["output_mode"] = OutputMode.RECIPE_ONLY.value
+    with pytest.raises(ValidationError, match="summary_table"):
+        PivotData.model_validate(invalid)
+
+    ragged = dict(dumped)
+    ragged["cells"] = [["IT", 90], ["HR"]]
+    with pytest.raises(ValidationError, match="match the header count"):
+        PivotData.model_validate(ragged)
+
+
+def test_pivot_recipe_hash_is_deterministic_and_provenance_sensitive() -> None:
+    data = _pivot_data()
+    recipe = _pivot_recipe(data)
+
+    assert recipe.recipe_version == 1
+    assert recipe.data_hash == data.content_hash
+    assert recipe.recipe_hash == _pivot_recipe(data).recipe_hash
+    assert recipe.model_dump(mode="json")["recipe_hash"] == recipe.recipe_hash
+    assert recipe.recipe_hash != _pivot_recipe(data).model_copy(
+        update={"source_hash": "c" * 64}
+    ).recipe_hash
+
+    invalid = recipe.model_dump(mode="json")
+    invalid["output_mode"] = OutputMode.RECIPE_ONLY.value
+    with pytest.raises(ValidationError, match="recipe-only"):
+        PivotRecipe.model_validate(invalid)
+
+
+def test_pivot_artifact_hash_and_execution_result_round_trip() -> None:
+    data = _pivot_data()
+    recipe = _pivot_recipe(data)
+    artifact = PivotArtifact(
+        sheet_name="Pivot Summary",
+        anchor_cell="$A$1",
+        recipe=recipe,
+        row_count=data.row_count,
+        column_count=data.column_count,
+        cell_count=data.cell_count,
+        recipe_path="pivot.recipe.json",
+    )
+
+    assert artifact.recipe_hash == recipe.recipe_hash
+    assert artifact.artifact_hash == PivotArtifact(
+        sheet_name="Pivot Summary",
+        anchor_cell="$A$1",
+        recipe=recipe,
+        row_count=data.row_count,
+        column_count=data.column_count,
+        cell_count=data.cell_count,
+        recipe_path="pivot.recipe.json",
+    ).artifact_hash
+
+    result = ExecutionResult(
+        status=ExecutionStatus.OK,
+        message="pivot summary written",
+        pivot=artifact,
+    )
+    restored = ExecutionResult.model_validate(result.model_dump(mode="json"))
+    assert restored == result
+    assert restored.pivot is not None
+    assert restored.pivot.artifact_hash == artifact.artifact_hash
+
+    with pytest.raises(ValidationError, match="A1-style"):
+        PivotArtifact(
+            sheet_name="Pivot Summary",
+            anchor_cell="A0",
+            recipe=recipe,
+            cell_count=recipe.cell_count,
+        )
+    with pytest.raises(ValidationError, match="must match the recipe"):
+        PivotArtifact(
+            sheet_name="Pivot Summary",
+            anchor_cell="A1",
+            recipe=recipe,
+            cell_count=recipe.cell_count + 1,
+        )
+    with pytest.raises(ValidationError, match="rectangular grid"):
+        PivotArtifact(
+            sheet_name="Pivot Summary",
+            anchor_cell="A1",
+            recipe=recipe,
+            row_count=1,
+            column_count=2,
+            cell_count=recipe.cell_count,
+        )

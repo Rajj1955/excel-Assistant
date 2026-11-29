@@ -18,6 +18,19 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from excel_assistant.enums import FormulaCompatibility, WritePolicy
 from excel_assistant.errors import ConfigurationError
 
+
+def is_valid_pivot_recipe_suffix(suffix: str) -> bool:
+    """Return whether ``suffix`` is a safe single-filename JSON sidecar suffix."""
+
+    if not suffix.startswith(".") or not suffix.endswith(".json"):
+        return False
+    if len(suffix) <= len(".json"):
+        return False
+    if suffix != suffix.strip() or ".." in suffix:
+        return False
+    return re.search(r'[\\/:*?"<>|\x00-\x1f]', suffix) is None
+
+
 #: Standard business abbreviations applied to *header names* during resolution.
 #: They are never applied to free-form query text, so words such as "no"
 #: keep their ordinary meaning inside a sentence.
@@ -130,10 +143,13 @@ class WriteConfig(BaseModel):
     table_sheet_name: str = Field(default="Assistant Table", min_length=1)
     chart_sheet_name: str = Field(default="Assistant Charts", min_length=1)
     chart_anchor_cell: str = Field(default="E2", min_length=1)
+    pivot_sheet_name: str = Field(default="Assistant Pivot", min_length=1)
+    pivot_anchor_cell: str = Field(default="A1", min_length=1)
+    pivot_recipe_suffix: str = Field(default=".pivot.json", min_length=5)
     create_backup_in_place: bool = True
 
     @model_validator(mode="after")
-    def _check_chart_settings(self) -> "WriteConfig":
+    def _check_helper_settings(self) -> "WriteConfig":
         if len(self.chart_sheet_name) > 31 or re.search(r"[\\/*?:\[\]]", self.chart_sheet_name):
             raise ValueError("write.chart_sheet_name is not a valid Excel sheet name")
         if re.fullmatch(r"[A-Za-z]{1,3}[1-9][0-9]{0,6}", self.chart_anchor_cell) is None:
@@ -146,6 +162,22 @@ class WriteConfig(BaseModel):
             raise ValueError(
                 "write.chart_sheet_name must differ from write.results_sheet_name "
                 "and write.table_sheet_name"
+            )
+        if len(self.pivot_sheet_name) > 31 or re.search(
+            r"[\\/*?:\[\]]", self.pivot_sheet_name
+        ):
+            raise ValueError("write.pivot_sheet_name is not a valid Excel sheet name")
+        if re.fullmatch(r"[A-Za-z]{1,3}[1-9][0-9]{0,6}", self.pivot_anchor_cell) is None:
+            raise ValueError("write.pivot_anchor_cell must be a canonical A1 cell reference")
+        reserved = {*existing_helpers, self.chart_sheet_name.strip().casefold()}
+        if self.pivot_sheet_name.strip().casefold() in reserved:
+            raise ValueError(
+                "write.pivot_sheet_name must differ from write.results_sheet_name, "
+                "write.table_sheet_name and write.chart_sheet_name"
+            )
+        if not is_valid_pivot_recipe_suffix(self.pivot_recipe_suffix):
+            raise ValueError(
+                "write.pivot_recipe_suffix must be a safe single-filename .json suffix"
             )
         return self
 
@@ -411,6 +443,15 @@ def load_config(*, backend_root: Path | None = None) -> AppConfig:
         ),
         chart_anchor_cell=(
             _env("EXCEL_ASSISTANT_CHART_ANCHOR") or "E2"
+        ),
+        pivot_sheet_name=(
+            _env("EXCEL_ASSISTANT_PIVOT_SHEET") or "Assistant Pivot"
+        ),
+        pivot_anchor_cell=(
+            _env("EXCEL_ASSISTANT_PIVOT_ANCHOR") or "A1"
+        ),
+        pivot_recipe_suffix=(
+            _env("EXCEL_ASSISTANT_PIVOT_RECIPE_SUFFIX") or ".pivot.json"
         ),
     )
     formula = FormulaConfig(

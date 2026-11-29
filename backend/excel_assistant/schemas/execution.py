@@ -6,6 +6,7 @@ import re
 import uuid
 from datetime import datetime, timezone
 from enum import StrEnum
+from typing import Literal
 
 from pydantic import (
     BaseModel,
@@ -19,10 +20,18 @@ from pydantic import (
 from excel_assistant.enums import (
     EngineTag,
     FormulaCompatibility,
+    OutputMode,
     RecalcState,
     WritePolicy,
 )
-from excel_assistant.schemas.plan import ChartType
+from excel_assistant.schemas.plan import (
+    ChartType,
+    Condition,
+    FieldRef,
+    PivotTotals,
+    PivotValue,
+    canonical_digest,
+)
 
 
 class ExecutionStatus(StrEnum):
@@ -279,6 +288,187 @@ class ChartArtifact(BaseModel):
     row_count: int = Field(ge=1)
 
 
+PivotScalar = str | int | float | bool | None
+
+
+class PivotData(BaseModel):
+    """JSON-safe static pivot values computed from cached workbook cells.
+
+    This contract records independently computed output only. It does not
+    create a native PivotTable and does not imply that Excel has recalculated
+    anything. ``cells`` is the flattened summary table in deterministic
+    first-seen group order, with totals included only when requested.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    node_id: str = Field(min_length=1)
+    source_sheet: str = Field(min_length=1)
+    row_fields: tuple[FieldRef, ...] = Field(min_length=1)
+    column_fields: tuple[FieldRef, ...] = ()
+    value_fields: tuple[PivotValue, ...] = Field(min_length=1)
+    filters: tuple[Condition, ...] = ()
+    totals: PivotTotals = Field(default_factory=PivotTotals)
+    output_mode: OutputMode = OutputMode.SUMMARY_TABLE
+    headers: tuple[str, ...] = Field(min_length=1)
+    cells: tuple[tuple[PivotScalar, ...], ...] = ()
+
+    @model_validator(mode="after")
+    def _check_pivot_shape(self) -> "PivotData":
+        if self.output_mode is not OutputMode.SUMMARY_TABLE:
+            raise ValueError("Phase 4 supports only summary_table pivot output")
+        width = len(self.headers)
+        if any(len(row) != width for row in self.cells):
+            raise ValueError("every pivot cell row must match the header count")
+        return self
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def row_count(self) -> int:
+        return len(self.cells)
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def column_count(self) -> int:
+        return len(self.headers)
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def cell_count(self) -> int:
+        return self.row_count * self.column_count
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def content_hash(self) -> str:
+        """Deterministic hash of the evaluated summary, excluding provenance."""
+
+        return canonical_digest(
+            {
+                "node_id": self.node_id,
+                "source_sheet": self.source_sheet,
+                "row_fields": [
+                    field.model_dump(mode="json") for field in self.row_fields
+                ],
+                "column_fields": [
+                    field.model_dump(mode="json") for field in self.column_fields
+                ],
+                "value_fields": [
+                    field.model_dump(mode="json") for field in self.value_fields
+                ],
+                "filters": [item.model_dump(mode="json") for item in self.filters],
+                "totals": self.totals.model_dump(mode="json"),
+                "output_mode": self.output_mode.value,
+                "headers": list(self.headers),
+                "cells": [list(row) for row in self.cells],
+            }
+        )
+
+
+class PivotRecipe(BaseModel):
+    """Versioned, hashable description of a written static pivot summary."""
+
+    model_config = ConfigDict(frozen=True)
+
+    recipe_version: Literal[1] = 1
+    source_sheet: str = Field(min_length=1)
+    source_hash: str = Field(min_length=1)
+    plan_hash: str = Field(min_length=1)
+    data_hash: str = Field(min_length=1)
+    row_fields: tuple[FieldRef, ...] = Field(min_length=1)
+    column_fields: tuple[FieldRef, ...] = ()
+    value_fields: tuple[PivotValue, ...] = Field(min_length=1)
+    filters: tuple[Condition, ...] = ()
+    totals: PivotTotals = Field(default_factory=PivotTotals)
+    output_mode: OutputMode = OutputMode.SUMMARY_TABLE
+    cell_count: int = Field(default=0, ge=0)
+
+    @model_validator(mode="after")
+    def _check_recipe_mode(self) -> "PivotRecipe":
+        if self.output_mode is not OutputMode.SUMMARY_TABLE:
+            raise ValueError("recipe-only pivot output is not supported")
+        return self
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def recipe_hash(self) -> str:
+        """Deterministic hash of the recipe payload, excluding the hash itself."""
+
+        return canonical_digest(
+            {
+                "recipe_version": self.recipe_version,
+                "source_sheet": self.source_sheet,
+                "source_hash": self.source_hash,
+                "plan_hash": self.plan_hash,
+                "data_hash": self.data_hash,
+                "row_fields": [
+                    field.model_dump(mode="json") for field in self.row_fields
+                ],
+                "column_fields": [
+                    field.model_dump(mode="json") for field in self.column_fields
+                ],
+                "value_fields": [
+                    field.model_dump(mode="json") for field in self.value_fields
+                ],
+                "filters": [item.model_dump(mode="json") for item in self.filters],
+                "totals": self.totals.model_dump(mode="json"),
+                "output_mode": self.output_mode.value,
+                "cell_count": self.cell_count,
+            }
+        )
+
+
+class PivotArtifact(BaseModel):
+    """Deterministic workbook placement metadata for a static pivot summary."""
+
+    model_config = ConfigDict(frozen=True)
+
+    sheet_name: str = Field(min_length=1)
+    anchor_cell: str = Field(min_length=1)
+    recipe: PivotRecipe
+    row_count: int = Field(default=0, ge=0)
+    column_count: int = Field(default=0, ge=0)
+    cell_count: int = Field(default=0, ge=0)
+    recipe_path: str | None = None
+
+    @field_validator("anchor_cell")
+    @classmethod
+    def _check_anchor(cls, value: str) -> str:
+        cleaned = value.replace("$", "").upper()
+        if re.fullmatch(r"[A-Z]{1,3}[1-9][0-9]{0,6}", cleaned) is None:
+            raise ValueError("anchor_cell must be a plain A1-style reference")
+        return value
+
+    @model_validator(mode="after")
+    def _check_counts(self) -> "PivotArtifact":
+        if self.cell_count != self.recipe.cell_count:
+            raise ValueError("pivot artifact cell count must match the recipe")
+        if self.row_count * self.column_count != self.cell_count:
+            raise ValueError("pivot artifact counts must describe a rectangular grid")
+        return self
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def recipe_hash(self) -> str:
+        return self.recipe.recipe_hash
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def artifact_hash(self) -> str:
+        """Deterministic hash of placement plus recipe provenance."""
+
+        return canonical_digest(
+            {
+                "sheet_name": self.sheet_name,
+                "anchor_cell": self.anchor_cell,
+                "recipe_hash": self.recipe_hash,
+                "row_count": self.row_count,
+                "column_count": self.column_count,
+                "cell_count": self.cell_count,
+                "recipe_path": self.recipe_path,
+            }
+        )
+
+
 class ExecutionResult(BaseModel):
     """What the executor returns to the pipeline / UI layer."""
 
@@ -291,6 +481,7 @@ class ExecutionResult(BaseModel):
     value: IndependentValue | None = None
     table: TableResult | None = None
     chart: ChartArtifact | None = None
+    pivot: PivotArtifact | None = None
     output_path: str | None = None
     write_policy: WritePolicy = WritePolicy.COPY_ONLY
     audit: AuditEntry | None = None

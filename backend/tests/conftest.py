@@ -71,6 +71,7 @@ def make_interpretation():
         condition_group: Any = None,
         entities: tuple[Any, ...] = (),
         sorts: tuple[Any, ...] = (),
+        pivot: Any = None,
         query: str = "test query",
     ) -> RuleInterpretation:
         candidates = (IntentCandidate(intent=intent, confidence=confidence),)
@@ -86,6 +87,7 @@ def make_interpretation():
             conditions=conditions,
             condition_group=condition_group,
             sorts=sorts,
+            pivot=pivot,
             warnings=warnings,
         )
         return RuleInterpretation(

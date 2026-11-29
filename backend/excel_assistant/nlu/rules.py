@@ -29,6 +29,7 @@ from excel_assistant.nlu.entities import EntityExtraction, extract_entities
 from excel_assistant.nlu.joins import parse_join_evidence
 from excel_assistant.nlu.lookups import parse_lookup_evidence
 from excel_assistant.nlu.negation import NegationAnalysis, detect_negation
+from excel_assistant.nlu.pivots import has_pivot_cue, parse_pivot_evidence
 from excel_assistant.nlu.preprocessing import PreprocessedQuery, preprocess_query
 from excel_assistant.nlu.values import COUNT_TOKEN_SOURCE
 from excel_assistant.schemas.nlu import (
@@ -829,6 +830,16 @@ class RuleEngine:
             if decision.intent is Intent.CREATE_CHART
             else None
         )
+        pivot = (
+            parse_pivot_evidence(
+                preprocessed,
+                conditions=conditions.conditions,
+                condition_group=conditions.condition_group,
+            )
+            if decision.intent is Intent.PIVOT_SUMMARY
+            or has_pivot_cue(preprocessed)
+            else None
+        )
         modifiers = _lookup_negation_modifier(
             preprocessed,
             negation,
@@ -853,6 +864,8 @@ class RuleEngine:
             warnings.extend(join.warnings)
         if chart is not None:
             warnings.extend(chart.warnings)
+        if pivot is not None:
+            warnings.extend(pivot.warnings)
         if modifiers.negated and not any(
             warning.startswith("operation-negated:") for warning in warnings
         ):
@@ -884,6 +897,7 @@ class RuleEngine:
             lookup=lookup.spec if lookup is not None else None,
             join=join.spec if join is not None else None,
             chart=chart.spec if chart is not None else None,
+            pivot=pivot.spec if pivot is not None else None,
             layer=NLULayer.RULES,
             warnings=_dedupe(warnings),
         )

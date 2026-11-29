@@ -18,7 +18,7 @@ from typing import Final
 from pydantic import ValidationError
 
 from excel_assistant.config import AppConfig, load_config
-from excel_assistant.enums import Decision
+from excel_assistant.enums import Decision, OutputMode
 from excel_assistant.errors import PlanningError
 from excel_assistant.planning.errors import (
     planning_error,
@@ -37,6 +37,7 @@ from excel_assistant.planning.validation import validate_plan
 from excel_assistant.planning.value_binding import bind_value_evidence
 from excel_assistant.schemas.confidence import ConfidenceDecision, ConfidenceSource
 from excel_assistant.schemas.nlu import (
+    AggregateFunction,
     ChartKind,
     ConditionGroup,
     ConditionSpec,
@@ -44,6 +45,7 @@ from excel_assistant.schemas.nlu import (
     EntityKind,
     Intent,
     JoinKind,
+    PivotSpec,
     JoinProjectionSpec,
     JoinSpec,
     LookupSpec,
@@ -56,6 +58,7 @@ from excel_assistant.schemas.plan import (
     AggregateNode,
     ChartNode,
     ChartType,
+    Condition,
     EmitKind,
     EmitNode,
     FieldRef,
@@ -68,6 +71,9 @@ from excel_assistant.schemas.plan import (
     LookupMode,
     LookupNode,
     OperationPlan,
+    PivotNode,
+    PivotTotals,
+    PivotValue,
     ScanNode,
     plan_id_from_ast,
     SortKey,
@@ -107,6 +113,21 @@ _CHART_WARNING_PREFIXES: Final[tuple[str, ...]] = (
     "unsupported-chart-type:",
     "missing-chart-category:",
     "missing-chart-value:",
+)
+_PIVOT_WARNING_PREFIXES: Final[tuple[str, ...]] = (
+    "ambiguous-pivot-evidence:",
+    "missing-pivot-row:",
+    "missing-pivot-value:",
+    "unsupported-pivot-output-mode:",
+    "unsupported-pivot-aggregate:",
+)
+# Multiple explicit value aggregates are valid in a pivot. The Phase 1
+# single-function warnings are therefore handled by the pivot builder instead
+# of blocking the plan before it is built.
+_PIVOT_DEFERRED_PREFIXES: Final[tuple[str, ...]] = (
+    *_PIVOT_WARNING_PREFIXES,
+    "multiple-aggregate-functions:",
+    "unsupported-aggregate:",
 )
 _SUPPORTED_CHART_TYPES: Final[frozenset[ChartKind]] = frozenset(
     {
@@ -148,6 +169,7 @@ _SUPPORTED_INTENTS: Final[frozenset[Intent]] = frozenset(
         Intent.LOOKUP,
         Intent.JOIN,
         Intent.CREATE_CHART,
+        Intent.PIVOT_SUMMARY,
     }
 )
 _CELL_RE: Final[re.Pattern[str]] = re.compile(
@@ -190,6 +212,18 @@ def _chart_rejection_reason(warning: str) -> PlanRejectionReason:
     if warning.startswith("ambiguous-chart-evidence:"):
         return PlanRejectionReason.AMBIGUOUS_FIELD
     if warning.startswith("unsupported-chart-type:"):
+        return PlanRejectionReason.INVALID_VALUE
+    return PlanRejectionReason.MISSING_PARAMETER
+
+
+def _pivot_rejection_reason(warning: str) -> PlanRejectionReason:
+    """Map Phase 4 pivot evidence to a precise plan rejection reason."""
+
+    if warning.startswith("ambiguous-pivot-evidence:"):
+        return PlanRejectionReason.AMBIGUOUS_FIELD
+    if warning.startswith(
+        ("unsupported-pivot-output-mode:", "unsupported-pivot-aggregate:")
+    ):
         return PlanRejectionReason.INVALID_VALUE
     return PlanRejectionReason.MISSING_PARAMETER
 
@@ -271,6 +305,8 @@ class OperationPlanner:
             deferred_prefixes = _JOIN_WARNING_PREFIXES
         elif result.intent is Intent.CREATE_CHART:
             deferred_prefixes = _CHART_WARNING_PREFIXES
+        elif result.pivot is not None:
+            deferred_prefixes = _PIVOT_DEFERRED_PREFIXES
         planning_warnings = (
             tuple(
                 warning
@@ -395,6 +431,8 @@ class OperationPlanner:
             return self._build_join_plan(decision, schema)
         if intent is Intent.CREATE_CHART:
             return self._build_chart_plan(decision, schema)
+        if intent is Intent.PIVOT_SUMMARY:
+            return self._build_pivot_plan(decision, schema)
 
         sheet_hint = self._sheet_hint(result, schema)
         resolver = FieldResolver(
@@ -683,6 +721,294 @@ class OperationPlanner:
             raise with_traces(exc, resolver.traces) from exc
         except ValidationError as exc:
             raise with_traces(validation_error(exc), resolver.traces) from exc
+
+    def _build_pivot_plan(
+        self,
+        decision: ConfidenceDecision,
+        schema: WorkbookSchema,
+    ) -> tuple[OperationPlan, tuple[ResolutionTrace, ...]]:
+        """Build the canonical Phase 4 ``Scan -> Pivot`` AST.
+
+        ``PivotSpec`` is unresolved evidence. Every field is resolved through
+        the workbook-aware resolver here; NLU extraction alone never proves that
+        a column exists. Unstated aggregates and totals are not guessed.
+        """
+
+        result = decision.result
+        pivot = result.pivot
+        if pivot is None:
+            raise planning_error(
+                PlanRejectionReason.MISSING_PARAMETER,
+                "a pivot decision requires structured pivot evidence",
+                intent=result.intent.value,
+            )
+
+        blocker = next(
+            (
+                warning
+                for warning in pivot.warnings
+                if warning.startswith(_PIVOT_WARNING_PREFIXES)
+            ),
+            None,
+        )
+        if blocker is not None:
+            raise planning_error(
+                _pivot_rejection_reason(blocker),
+                f"pivot evidence blocks planning: {blocker}",
+                evidence=blocker,
+            )
+        self._check_pivot_evidence(pivot, result)
+
+        sheet_hint = self._sheet_hint(result, schema)
+        resolver = FieldResolver(
+            self.config,
+            schema,
+            preferred_sheet=sheet_hint,
+            resolutions=result.resolutions,
+        )
+        cache: dict[DetectedEntity, FieldRef] = {}
+
+        def resolve(entity: DetectedEntity) -> FieldRef:
+            if entity not in cache:
+                cache[entity] = resolver.resolve(entity)
+            return cache[entity]
+
+        try:
+            row_refs = tuple(resolve(entity) for entity in pivot.rows)
+            column_refs = tuple(resolve(entity) for entity in pivot.columns)
+            value_pairs = tuple(
+                (resolve(item.field), item.function) for item in pivot.values
+            )
+            filter_conditions: list[Condition] = []
+            for spec in pivot.filters:
+                translated = translate_condition(spec, resolver)
+                if not isinstance(translated, Condition):
+                    raise planning_error(
+                        PlanRejectionReason.INVALID_PLAN,
+                        "pivot filters must be flat predicates without leaf "
+                        "negation groups",
+                        field=spec.field.raw_text,
+                    )
+                filter_conditions.append(translated)
+
+            structural_refs = [
+                *row_refs,
+                *column_refs,
+                *(condition.field for condition in filter_conditions),
+            ]
+            refs = [
+                *structural_refs,
+                *(field for field, _ in value_pairs),
+            ]
+            sheet = sheet_hint or self._infer_sheet(cache, schema)
+            if any(ref.sheet != sheet for ref in refs):
+                raise planning_error(
+                    PlanRejectionReason.INVALID_PLAN,
+                    "all pivot fields must resolve to one worksheet",
+                    sheet=sheet,
+                    fields=sorted({ref.key for ref in refs}),
+                )
+
+            structural_keys = [ref.key for ref in structural_refs]
+            duplicates = sorted(
+                {key for key in structural_keys if structural_keys.count(key) > 1}
+            )
+            if duplicates:
+                raise planning_error(
+                    PlanRejectionReason.AMBIGUOUS_FIELD,
+                    "pivot row, column and filter fields must be distinct",
+                    duplicate_fields=duplicates,
+                )
+            assignments = [
+                f"{field.key}:{function.value}" for field, function in value_pairs
+            ]
+            duplicate_assignments = sorted(
+                {
+                    item
+                    for item in assignments
+                    if assignments.count(item) > 1
+                }
+            )
+            if duplicate_assignments:
+                raise planning_error(
+                    PlanRejectionReason.AMBIGUOUS_FIELD,
+                    "pivot value fields cannot repeat the same aggregate",
+                    duplicate_assignments=duplicate_assignments,
+                )
+
+            for field in (*row_refs, *column_refs):
+                self._check_pivot_field(field, schema, sheet, node_id="pivot1")
+            aliases: list[str] = []
+            values: list[PivotValue] = []
+            for field, function in value_pairs:
+                column = self._check_pivot_field(
+                    field, schema, sheet, node_id="pivot1"
+                )
+                if function is not AggregateFunction.COUNT and getattr(
+                    column, "data_type"
+                ) is not ColumnType.NUMERIC:
+                    raise planning_error(
+                        PlanRejectionReason.INVALID_FIELD_TYPE,
+                        f"pivot aggregate {function.value!r} requires a numeric "
+                        f"field, got {getattr(column, 'data_type').value}",
+                        node="pivot1",
+                        field=field.key,
+                        aggregate=function.value,
+                    )
+                base = (field.header or field.key).strip() or field.key
+                alias = f"{base}_{function.value}"
+                candidate = alias
+                suffix = 2
+                while candidate.casefold() in {item.casefold() for item in aliases}:
+                    candidate = f"{alias}_{suffix}"
+                    suffix += 1
+                aliases.append(candidate)
+                values.append(
+                    PivotValue(field=field, function=function, alias=candidate)
+                )
+
+            totals = PivotTotals(
+                rows=bool(pivot.totals.rows),
+                columns=bool(pivot.totals.columns),
+                grand=bool(pivot.totals.grand),
+            )
+            output_mode = (
+                OutputMode.SUMMARY_TABLE
+                if pivot.output_mode is None
+                else pivot.output_mode
+            )
+            nodes = (
+                ScanNode(id="scan1", sheet=sheet),
+                PivotNode(
+                    id="pivot1",
+                    rows=row_refs,
+                    columns=column_refs,
+                    values=tuple(values),
+                    filters=tuple(filter_conditions),
+                    totals=totals,
+                    output_mode=output_mode,
+                ),
+            )
+            plan = OperationPlan(
+                plan_id=self._plan_id(nodes),
+                query=decision.raw_query,
+                nodes=nodes,  # type: ignore[arg-type]
+            )
+            return plan, resolver.traces
+        except PlanningError as exc:
+            raise with_traces(exc, resolver.traces) from exc
+        except ValidationError as exc:
+            raise with_traces(validation_error(exc), resolver.traces) from exc
+
+    def _check_pivot_evidence(
+        self,
+        pivot: PivotSpec,
+        result: NLUResult,
+    ) -> None:
+        """Reject incomplete pivot evidence instead of filling it in."""
+
+        if not pivot.rows:
+            raise planning_error(
+                PlanRejectionReason.MISSING_PARAMETER,
+                "a pivot requires at least one row field",
+                parameter="rows",
+            )
+        if not pivot.values:
+            raise planning_error(
+                PlanRejectionReason.MISSING_PARAMETER,
+                "a pivot requires at least one value field",
+                parameter="values",
+            )
+        if pivot.output_mode is OutputMode.RECIPE_ONLY:
+            raise planning_error(
+                PlanRejectionReason.INVALID_VALUE,
+                "recipe-only pivot output is not supported; only summary_table "
+                "output is available",
+                parameter="output_mode",
+                value=pivot.output_mode.value,
+            )
+        if pivot.output_mode not in (None, OutputMode.SUMMARY_TABLE):
+            raise planning_error(
+                PlanRejectionReason.INVALID_VALUE,
+                f"unsupported pivot output mode {pivot.output_mode!r}",
+                parameter="output_mode",
+            )
+        approved = {
+            AggregateFunction.SUM,
+            AggregateFunction.COUNT,
+            AggregateFunction.AVERAGE,
+            AggregateFunction.MIN,
+            AggregateFunction.MAX,
+        }
+        for item in pivot.values:
+            if item.function is None:
+                raise planning_error(
+                    PlanRejectionReason.MISSING_PARAMETER,
+                    f"pivot value field {item.field.raw_text!r} has no explicit "
+                    "aggregate; no aggregate is inferred",
+                    field=item.field.raw_text,
+                )
+            if item.function not in approved:
+                raise planning_error(
+                    PlanRejectionReason.INVALID_VALUE,
+                    f"pivot aggregate {item.function.value!r} is not approved",
+                    aggregate=item.function.value,
+                )
+        if result.condition_group is not None or result.sorts:
+            raise planning_error(
+                PlanRejectionReason.INVALID_PLAN,
+                "pivot plans cannot combine condition groups or sorting",
+            )
+        if result.conditions and tuple(result.conditions) != tuple(pivot.filters):
+            raise planning_error(
+                PlanRejectionReason.INVALID_PLAN,
+                "pivot filters do not preserve the extracted filter evidence",
+            )
+        if (
+            result.lookup is not None
+            or result.join is not None
+            or result.chart is not None
+        ):
+            raise planning_error(
+                PlanRejectionReason.INVALID_PLAN,
+                "pivot plans cannot combine lookup, join or chart operations",
+            )
+        if result.aggregate_function is not None and not any(
+            item.function is result.aggregate_function for item in pivot.values
+        ):
+            raise planning_error(
+                PlanRejectionReason.INVALID_PLAN,
+                "the extracted aggregate is absent from the pivot value fields",
+                aggregate=result.aggregate_function.value,
+            )
+
+    def _check_pivot_field(
+        self,
+        field: FieldRef,
+        schema: WorkbookSchema,
+        sheet: str,
+        *,
+        node_id: str,
+    ) -> object:
+        column = schema.column_by_key(field.key)
+        if column is None or getattr(column, "sheet") != sheet:
+            raise planning_error(
+                PlanRejectionReason.UNRESOLVED_FIELD,
+                f"pivot field {field.key!r} is not present in the scanned sheet",
+                node=node_id,
+                field=field.key,
+                sheet=sheet,
+            )
+        column_type = getattr(column, "data_type")
+        if not comparable_column_type(column_type):
+            raise planning_error(
+                PlanRejectionReason.INVALID_FIELD_TYPE,
+                f"pivot field {field.key!r} has unusable type "
+                f"{getattr(column_type, 'value', column_type)}",
+                node=node_id,
+                field=field.key,
+            )
+        return column
 
     def _build_chart_plan(
         self,

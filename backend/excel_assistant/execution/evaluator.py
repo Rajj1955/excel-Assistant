@@ -27,8 +27,15 @@ import numpy as np
 import pandas as pd
 
 from excel_assistant.config import AppConfig
+from excel_assistant.enums import OutputMode
 from excel_assistant.errors import ExecutionError
-from excel_assistant.schemas.execution import ChartData, ChartSeries, IndependentValue
+from excel_assistant.schemas.execution import (
+    ChartData,
+    ChartSeries,
+    IndependentValue,
+    PivotData,
+    PivotScalar,
+)
 from excel_assistant.schemas.nlu import AggregateFunction, ComparisonOperator, LogicalOperator
 from excel_assistant.schemas.plan import (
     AggregateNode,
@@ -41,6 +48,7 @@ from excel_assistant.schemas.plan import (
     FilterNode,
     JoinNode,
     LookupNode,
+    PivotNode,
     ScanNode,
     SortNode,
     WriteNode,
@@ -75,6 +83,12 @@ _EXCEL_ERRORS = frozenset(
 _RANGE_RE = re.compile(
     r"^([A-Za-z]{1,3})([1-9][0-9]{0,6})(?::([A-Za-z]{1,3})([1-9][0-9]{0,6}))?$"
 )
+_PIVOT_BLANK_LABEL = "(blank)"
+_PIVOT_MISSING_LABEL = "(missing)"
+_PIVOT_SUBTOTAL_LABEL = "(subtotal)"
+_PIVOT_COLUMN_TOTAL_LABEL = "(column total)"
+_PIVOT_GRAND_LABEL = "(grand total)"
+_PIVOT_NO_COLUMN_GROUPS_LABEL = "(no column groups)"
 
 
 _CRITERIA_WILDCARDS = frozenset({"*", "?", "~"})
@@ -129,6 +143,7 @@ class EvaluationOutcome:
     node_values: Mapping[str, IndependentValue]
     warnings: tuple[str, ...]
     chart: ChartData | None = None
+    pivot: PivotData | None = None
 
 
 class _ScalarSignal(Exception):
@@ -162,6 +177,7 @@ class _State:
     warnings: list[str] = field(default_factory=list)
     previous_id: str | None = None
     chart: ChartData | None = None
+    pivot: PivotData | None = None
 
 
 def evaluate_plan(
@@ -176,7 +192,9 @@ def evaluate_plan(
     validated = require_validation_issued_plan(plan)
     operation_plan = validated.plan
     if not operation_plan.nodes:  # pragma: no cover - OperationPlan forbids this
-        raise ExecutionError("a validated plan has no nodes", details={"plan_id": validated.plan_id})
+        raise ExecutionError(
+            "a validated plan has no nodes", details={"plan_id": validated.plan_id}
+        )
 
     scan_node = operation_plan.nodes[0]
     if not isinstance(scan_node, ScanNode):
@@ -256,10 +274,20 @@ def evaluate_plan(
                 final_value = IndependentValue(value=state.chart.row_count)
                 final_frame = None
                 state.node_values[node.id] = final_value
+            elif isinstance(node, PivotNode):
+                current = _source_frame(
+                    state, node.id, getattr(node, "source_node", None)
+                )
+                state.pivot = _evaluate_pivot(state, node, current)
+                final_value = IndependentValue(value=state.pivot.cell_count)
+                final_frame = None
+                state.node_values[node.id] = final_value
             elif isinstance(node, EmitNode):
                 source_id = node.source_node or state.previous_id
                 if source_id is None:
-                    raise ExecutionError(f"emit node {node.id!r} has no source", details={"node": node.id})
+                    raise ExecutionError(
+                        f"emit node {node.id!r} has no source", details={"node": node.id}
+                    )
                 if node.kind is EmitKind.TABLE:
                     table = state.frames.get(source_id)
                     if table is None:
@@ -282,8 +310,9 @@ def evaluate_plan(
                 final_value = _scalar_for(state, node.id, source_id)
                 final_frame = None
             else:  # pragma: no cover - schema discriminator limits node types
+                kind = getattr(node, "node", type(node).__name__)
                 raise ExecutionError(
-                    f"unsupported execution node kind {getattr(node, 'node', type(node).__name__)!r}",
+                    f"unsupported execution node kind {kind!r}",
                     details={"node": getattr(node, "id", None)},
                 )
             state.previous_id = node.id
@@ -294,6 +323,7 @@ def evaluate_plan(
             node_values=MappingProxyType(dict(state.node_values)),
             warnings=tuple(state.warnings),
             chart=state.chart,
+            pivot=state.pivot,
         )
 
     if final_value is None:  # pragma: no cover - validated plans always terminate
@@ -304,6 +334,7 @@ def evaluate_plan(
         node_values=MappingProxyType(dict(state.node_values)),
         warnings=tuple(state.warnings),
         chart=state.chart,
+        pivot=state.pivot,
     )
 
 
@@ -569,7 +600,9 @@ def _to_independent(value: object) -> IndependentValue:
         return IndependentValue(is_nan=True)
     if isinstance(value, (float, np.floating)):
         number = float(value)
-        return IndependentValue(is_nan=True) if math.isnan(number) else IndependentValue(value=number)
+        if math.isnan(number):
+            return IndependentValue(is_nan=True)
+        return IndependentValue(value=number)
     if isinstance(value, (bool, np.bool_)):
         return IndependentValue(value=bool(value))
     if isinstance(value, (int, np.integer)):
@@ -901,6 +934,52 @@ def _evaluate_join(
     return pd.DataFrame.from_records(rows, columns=aliases)
 
 
+@dataclass(frozen=True)
+class _AggregateResult:
+    """One aggregate plus the numeric population that produced it."""
+
+    value: PivotScalar
+    count: int
+
+
+def _aggregate_series(
+    series: pd.Series,
+    function: AggregateFunction,
+    *,
+    field_key: str,
+    node_id: str,
+) -> _AggregateResult:
+    """The Phase 1 aggregate semantics shared with static pivot cells."""
+
+    if function is AggregateFunction.COUNT:
+        count = int(series.map(_is_countable_number).sum())
+        return _AggregateResult(value=count, count=count)
+
+    error = _first_error(series)
+    if error is not None:
+        return _AggregateResult(value=error, count=0)
+
+    numeric = _numeric_series(series, field_key=field_key).dropna()
+    count = int(len(numeric))
+    if function is AggregateFunction.SUM:
+        return _AggregateResult(
+            value=0 if numeric.empty else float(numeric.sum()),
+            count=count,
+        )
+    if numeric.empty:
+        return _AggregateResult(value=None, count=0)
+    if function is AggregateFunction.AVERAGE:
+        return _AggregateResult(value=float(numeric.mean()), count=count)
+    if function is AggregateFunction.MIN:
+        return _AggregateResult(value=float(numeric.min()), count=count)
+    if function is AggregateFunction.MAX:
+        return _AggregateResult(value=float(numeric.max()), count=count)
+    raise ExecutionError(
+        f"unsupported aggregate function {function.value!r}",
+        details={"node": node_id, "function": function.value},
+    )
+
+
 def _aggregate(state: _State, node: AggregateNode, frame: pd.DataFrame) -> IndependentValue:
     if node.field is None:
         if node.function is not AggregateFunction.COUNT:
@@ -917,31 +996,526 @@ def _aggregate(state: _State, node: AggregateNode, frame: pd.DataFrame) -> Indep
             )
         )
 
-    column, label = _resolve_field(state, node.field, node.id)
-    series = frame[label]
-    if node.function is AggregateFunction.COUNT:
-        return IndependentValue(
-            value=int(series.map(_is_countable_number).sum())
+    _, label = _resolve_field(state, node.field, node.id)
+    result = _aggregate_series(
+        frame[label],
+        node.function,
+        field_key=node.field.key,
+        node_id=node.id,
+    )
+    if isinstance(result.value, str) and result.value in _EXCEL_ERRORS:
+        return IndependentValue(error=result.value)
+    if result.value is None:
+        return IndependentValue(is_nan=True)
+    return _to_independent(result.value)
+
+
+# -- static pivot summaries --------------------------------------------------
+
+
+def _pivot_error(reason: str, message: str, **details: object) -> ExecutionError:
+    """Create a typed pivot failure with a stable machine-readable code."""
+
+    error = ExecutionError(message, details={"reason": reason, **details})
+    error.code = reason
+    return error
+
+
+@dataclass(frozen=True)
+class _PivotKeyPart:
+    """One deterministic grouping key component and its display label."""
+
+    kind: str
+    value: object
+    label: PivotScalar
+
+
+def _pivot_group_key(value: object, *, field_key: str) -> _PivotKeyPart:
+    """Key a cached cell without coercing, dropping or inventing its value."""
+
+    if _is_excel_error(value):
+        text = str(value).strip().upper()
+        return _PivotKeyPart("error", text, text)
+    if value is None:
+        return _PivotKeyPart("blank", None, _PIVOT_BLANK_LABEL)
+    if value is pd.NA or value is pd.NaT:
+        return _PivotKeyPart("missing", None, _PIVOT_MISSING_LABEL)
+    if isinstance(value, (bool, np.bool_)):
+        result = bool(value)
+        return _PivotKeyPart("boolean", result, result)
+    if isinstance(value, datetime):
+        return _PivotKeyPart("date", value, value.isoformat())
+    if isinstance(value, date):
+        moment = datetime.combine(value, time.min)
+        return _PivotKeyPart("date", moment, moment.isoformat())
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            raise _pivot_error(
+                "pivot-unsupported-group-value",
+                f"pivot field {field_key!r} has a non-finite decimal value",
+                field=field_key,
+            )
+        return _PivotKeyPart("number", value, float(value))
+    if isinstance(value, (int, np.integer)):
+        result = int(value)
+        return _PivotKeyPart("number", Decimal(result), result)
+    if isinstance(value, (float, np.floating)):
+        number = float(value)
+        if math.isnan(number):
+            return _PivotKeyPart("missing", None, _PIVOT_MISSING_LABEL)
+        if not math.isfinite(number):
+            raise _pivot_error(
+                "pivot-unsupported-group-value",
+                f"pivot field {field_key!r} has a non-finite numeric value",
+                field=field_key,
+            )
+        return _PivotKeyPart("number", Decimal(str(number)), number)
+    if isinstance(value, str):
+        return _PivotKeyPart("text", value, value)
+    raise _pivot_error(
+        "pivot-unsupported-group-value",
+        f"pivot field {field_key!r} has an unsupported cached value type",
+        field=field_key,
+        value_type=type(value).__name__,
+    )
+
+
+def _pivot_unique_header(base: str, used: set[str]) -> str:
+    candidate = (base or "column").strip() or "column"
+    while candidate.casefold() in used:
+        candidate = f"{candidate}_"
+    used.add(candidate.casefold())
+    return candidate
+
+
+def _pivot_field_header(
+    state: _State,
+    field: FieldRef,
+    used: set[str],
+) -> str:
+    base = (field.header or state.labels.get(field.key) or field.key).strip()
+    return _pivot_unique_header(base, used)
+
+
+def _pivot_value_base_header(
+    state: _State,
+    item: Any,
+    used: set[str],
+) -> str:
+    if item.alias and item.alias.strip():
+        base = item.alias.strip()
+    else:
+        field = (item.field.header or state.labels.get(item.field.key) or item.field.key).strip()
+        base = f"{field}_{item.function.value}"
+    return _pivot_unique_header(base, used)
+
+
+@dataclass
+class _PivotGroupNode:
+    """One node in a row or column grouping hierarchy."""
+
+    key: tuple[_PivotKeyPart, ...] = ()
+    rows: list[int] = field(default_factory=list)
+    children: dict[_PivotKeyPart, "_PivotGroupNode"] = field(default_factory=dict)
+    order: list[_PivotKeyPart] = field(default_factory=list)
+
+
+def _pivot_build_tree(
+    frame: pd.DataFrame,
+    field_keys: tuple[str, ...],
+    field_labels: tuple[str, ...],
+    indices: tuple[int, ...],
+) -> _PivotGroupNode:
+    root = _PivotGroupNode()
+    for row_index in indices:
+        parent = root
+        prefix: tuple[_PivotKeyPart, ...] = ()
+        for field_key, label in zip(field_keys, field_labels):
+            part = _pivot_group_key(frame[label].iloc[row_index], field_key=field_key)
+            prefix = (*prefix, part)
+            child = parent.children.get(part)
+            if child is None:
+                child = _PivotGroupNode(key=prefix)
+                parent.children[part] = child
+                parent.order.append(part)
+            child.rows.append(row_index)
+            parent = child
+    return root
+
+
+@dataclass(frozen=True)
+class _PivotRowSpec:
+    kind: str
+    labels: tuple[PivotScalar, ...]
+    rows: tuple[int, ...]
+
+
+def _pivot_row_specs(
+    root: _PivotGroupNode,
+    depth_count: int,
+    totals: Any,
+    all_rows: tuple[int, ...],
+) -> tuple[_PivotRowSpec, ...]:
+    specs: list[_PivotRowSpec] = []
+
+    def visit(node: _PivotGroupNode, depth: int) -> None:
+        if depth == depth_count:
+            specs.append(
+                _PivotRowSpec(
+                    "detail",
+                    tuple(part.label for part in node.key),
+                    tuple(node.rows),
+                )
+            )
+            return
+        for part in node.order:
+            child = node.children[part]
+            visit(child, depth + 1)
+            if totals.rows and depth + 1 < depth_count:
+                labels = tuple(item.label for item in child.key) + (
+                    _PIVOT_SUBTOTAL_LABEL,
+                ) * (depth_count - depth - 1)
+                specs.append(_PivotRowSpec("subtotal", labels, tuple(child.rows)))
+
+    visit(root, 0)
+    if totals.grand:
+        specs.append(
+            _PivotRowSpec(
+                "grand",
+                (_PIVOT_GRAND_LABEL,) * depth_count,
+                tuple(all_rows),
+            )
+        )
+    return tuple(specs)
+
+
+@dataclass(frozen=True)
+class _PivotColumnSpec:
+    kind: str
+    label: str
+    rows: tuple[int, ...]
+    row_set: frozenset[int]
+
+
+def _pivot_composite_label(
+    parts: tuple[PivotScalar, ...],
+    headers: tuple[str, ...],
+) -> str:
+    filled = parts + (_PIVOT_COLUMN_TOTAL_LABEL,) * (len(headers) - len(parts))
+    return " | ".join(
+        f"{header}={value}" for header, value in zip(headers, filled)
+    )
+
+
+def _pivot_column_specs(
+    root: _PivotGroupNode,
+    headers: tuple[str, ...],
+    totals: Any,
+    all_rows: tuple[int, ...],
+) -> tuple[_PivotColumnSpec, ...]:
+    if not headers:
+        return (
+            _PivotColumnSpec("all", "", tuple(all_rows), frozenset(all_rows)),
         )
 
-    error = _first_error(series)
-    if error is not None:
-        return IndependentValue(error=error)
+    specs: list[_PivotColumnSpec] = []
 
-    numeric = _numeric_series(series, field_key=node.field.key).dropna()
-    if node.function is AggregateFunction.SUM:
-        return _to_independent(0 if numeric.empty else float(numeric.sum()))
-    if numeric.empty:
-        return IndependentValue(is_nan=True)
-    if node.function is AggregateFunction.AVERAGE:
-        return _to_independent(float(numeric.mean()))
-    if node.function is AggregateFunction.MIN:
-        return _to_independent(float(numeric.min()))
-    if node.function is AggregateFunction.MAX:
-        return _to_independent(float(numeric.max()))
-    raise ExecutionError(
-        f"unsupported aggregate function {node.function.value!r}",
-        details={"node": node.id, "function": node.function.value},
+    def add(kind: str, parts: tuple[PivotScalar, ...], rows: list[int]) -> None:
+        specs.append(
+            _PivotColumnSpec(
+                kind,
+                _pivot_composite_label(parts, headers),
+                tuple(rows),
+                frozenset(rows),
+            )
+        )
+
+    def visit(node: _PivotGroupNode, depth: int) -> None:
+        if depth == len(headers):
+            if depth > 0:
+                add(
+                    "detail",
+                    tuple(item.label for item in node.key),
+                    node.rows,
+                )
+            return
+        for part in node.order:
+            child = node.children[part]
+            visit(child, depth + 1)
+            if totals.columns and depth + 1 < len(headers):
+                add(
+                    "subtotal",
+                    tuple(item.label for item in child.key),
+                    child.rows,
+                )
+
+    visit(root, 0)
+    if totals.grand:
+        add("grand", (_PIVOT_GRAND_LABEL,) * len(headers), list(all_rows))
+    if not specs:
+        specs.append(
+            _PivotColumnSpec(
+                "empty",
+                _PIVOT_NO_COLUMN_GROUPS_LABEL,
+                (),
+                frozenset(),
+            )
+        )
+    return tuple(specs)
+
+
+def _pivot_headers(
+    state: _State,
+    node: PivotNode,
+    column_specs: tuple[_PivotColumnSpec, ...],
+) -> tuple[str, ...]:
+    used: set[str] = set()
+    headers = [
+        _pivot_field_header(state, field, used) for field in node.rows
+    ]
+    if not node.columns:
+        headers.extend(
+            _pivot_value_base_header(state, item, used) for item in node.values
+        )
+        return tuple(headers)
+    for spec in column_specs:
+        for item in node.values:
+            base = _pivot_value_base_header(state, item, set())
+            full = f"{spec.label} | {base}" if spec.label else base
+            headers.append(_pivot_unique_header(full, used))
+    return tuple(headers)
+
+
+def _pivot_enforce_cap(
+    state: _State,
+    node: PivotNode,
+    *,
+    row_count: int,
+    column_count: int,
+) -> None:
+    header_cells = column_count
+    data_cells = row_count * column_count
+    required_cells = header_cells + data_cells
+    cap = state.config.phase.pivot_cell_cap
+    if required_cells > cap:
+        raise _pivot_error(
+            "pivot-cell-cap-exceeded",
+            f"pivot node {node.id!r} would materialise {required_cells} summary "
+            f"cells, over the configured cap of {cap}",
+            node=node.id,
+            cap=cap,
+            required_cells=required_cells,
+            data_cells=data_cells,
+            header_cells=header_cells,
+            row_count=row_count,
+            column_count=column_count,
+        )
+
+
+def _pivot_cell_value(value: PivotScalar) -> PivotScalar:
+    if value is None or isinstance(value, (str, bool, int)):
+        return value
+    if isinstance(value, float):
+        if math.isnan(value):
+            return None
+        if not math.isfinite(value):
+            raise _pivot_error(
+                "pivot-non-finite-value",
+                "a pivot aggregate produced a non-finite value",
+                value=repr(value),
+            )
+        return value
+    raise _pivot_error(
+        "pivot-unsupported-value",
+        f"a pivot aggregate produced an unsupported value type {type(value).__name__}",
+        value_type=type(value).__name__,
+    )
+
+
+def _pivot_values_equal(left: object, right: object) -> bool:
+    if isinstance(left, float) and math.isnan(left):
+        return isinstance(right, float) and math.isnan(right)
+    return left == right
+
+
+def _pivot_cross_check(
+    state: _State,
+    node: PivotNode,
+    frame: pd.DataFrame,
+    row_specs: tuple[_PivotRowSpec, ...],
+    column_specs: tuple[_PivotColumnSpec, ...],
+    all_rows: tuple[int, ...],
+) -> None:
+    """Verify detail groups partition the same raw rows used for totals."""
+
+    partition_rows = tuple(
+        sorted(row for spec in row_specs if spec.kind == "detail" for row in spec.rows)
+    )
+    checks: list[tuple[str, tuple[int, ...], tuple[int, ...]]] = [
+        ("all rows", all_rows, partition_rows)
+    ]
+    for spec in column_specs:
+        if spec.kind not in {"all", "detail"}:
+            continue
+        checks.append(
+            (
+                spec.label or "all rows",
+                tuple(row for row in all_rows if row in spec.row_set),
+                tuple(row for row in partition_rows if row in spec.row_set),
+            )
+        )
+
+    for item in node.values:
+        _, label = _resolve_field(state, item.field, node.id)
+        for scope, raw_rows, detail_rows in checks:
+            raw = _aggregate_series(
+                frame[label].iloc[list(raw_rows)],
+                item.function,
+                field_key=item.field.key,
+                node_id=node.id,
+            )
+            detail = _aggregate_series(
+                frame[label].iloc[list(detail_rows)],
+                item.function,
+                field_key=item.field.key,
+                node_id=node.id,
+            )
+            if not (
+                _pivot_values_equal(raw.value, detail.value)
+                and raw.count == detail.count
+            ):
+                raise _pivot_error(
+                    "pivot-total-mismatch",
+                    f"pivot node {node.id!r} failed its grand-total cross-check "
+                    f"for scope {scope!r}",
+                    node=node.id,
+                    field=item.field.key,
+                    aggregate=item.function.value,
+                    scope=scope,
+                    raw_value=raw.value,
+                    detail_value=detail.value,
+                    raw_count=raw.count,
+                    detail_count=detail.count,
+                )
+
+
+def _evaluate_pivot(state: _State, node: PivotNode, frame: pd.DataFrame) -> PivotData:
+    """Build a deterministic static pivot summary from cached workbook values."""
+
+    if state.config.phase.current_phase < 4:
+        raise _pivot_error(
+            "pivot-phase-gated",
+            f"pivot node {node.id!r} requires phase 4",
+            node=node.id,
+            required_phase=4,
+            current_phase=state.config.phase.current_phase,
+        )
+    if node.output_mode is not OutputMode.SUMMARY_TABLE:
+        raise _pivot_error(
+            "pivot-unsupported-output-mode",
+            f"pivot node {node.id!r} uses unsupported output mode "
+            f"{str(node.output_mode)!r}",
+            node=node.id,
+            output_mode=str(node.output_mode),
+        )
+
+    row_labels = tuple(
+        _resolve_field(state, field, node.id)[1] for field in node.rows
+    )
+    column_labels = tuple(
+        _resolve_field(state, field, node.id)[1] for field in node.columns
+    )
+    for item in node.values:
+        _resolve_field(state, item.field, node.id)
+    for condition in node.filters:
+        _resolve_field(state, condition.field, node.id)
+
+    mask = pd.Series(True, index=frame.index)
+    for condition in node.filters:
+        mask = mask & _condition_mask(state, condition, node.id, frame)
+    all_rows = tuple(
+        index for index, keep in enumerate(mask.tolist()) if bool(keep)
+    )
+
+    row_tree = _pivot_build_tree(
+        frame,
+        tuple(field.key for field in node.rows),
+        row_labels,
+        all_rows,
+    )
+    column_tree = _pivot_build_tree(
+        frame,
+        tuple(field.key for field in node.columns),
+        column_labels,
+        all_rows,
+    ) if node.columns else _PivotGroupNode()
+    column_display_headers = tuple(
+        _pivot_field_header(state, field, set()) for field in node.columns
+    )
+    row_specs = _pivot_row_specs(
+        row_tree, len(node.rows), node.totals, all_rows
+    )
+    column_specs = _pivot_column_specs(
+        column_tree, column_display_headers, node.totals, all_rows
+    )
+    headers = _pivot_headers(state, node, column_specs)
+    expected_width = len(row_labels) + len(column_specs) * len(node.values)
+    if len(headers) != expected_width:  # pragma: no cover - defensive invariant
+        raise _pivot_error(
+            "pivot-shape-mismatch",
+            f"pivot node {node.id!r} built {len(headers)} headers for "
+            f"{expected_width} value columns",
+            node=node.id,
+            headers=len(headers),
+            expected_width=expected_width,
+        )
+    _pivot_enforce_cap(
+        state,
+        node,
+        row_count=len(row_specs),
+        column_count=len(headers),
+    )
+    _pivot_cross_check(state, node, frame, row_specs, column_specs, all_rows)
+
+    aggregate_cache: dict[
+        tuple[str, AggregateFunction, tuple[int, ...]], _AggregateResult
+    ] = {}
+
+    def aggregate(indices: tuple[int, ...], item: Any) -> _AggregateResult:
+        key = (item.field.key, item.function, indices)
+        cached = aggregate_cache.get(key)
+        if cached is None:
+            cached = _aggregate_series(
+                frame[state.labels[item.field.key]].iloc[list(indices)],
+                item.function,
+                field_key=item.field.key,
+                node_id=node.id,
+            )
+            aggregate_cache[key] = cached
+        return cached
+
+    cells: list[tuple[PivotScalar, ...]] = []
+    for row_spec in row_specs:
+        values: list[PivotScalar] = []
+        for column_spec in column_specs:
+            indices = tuple(
+                row for row in row_spec.rows if row in column_spec.row_set
+            )
+            for item in node.values:
+                values.append(_pivot_cell_value(aggregate(indices, item).value))
+        cells.append((*row_spec.labels, *values))
+
+    return PivotData(
+        node_id=node.id,
+        source_sheet=state.scan_sheet,
+        row_fields=node.rows,
+        column_fields=node.columns,
+        value_fields=node.values,
+        filters=node.filters,
+        totals=node.totals,
+        output_mode=node.output_mode,
+        headers=headers,
+        cells=tuple(cells),
     )
 
 
@@ -1189,7 +1763,10 @@ def _compare_numeric_set(
 def _compare_dates(condition: Condition, series: pd.Series) -> pd.Series:
     non_error = ~series.map(_is_excel_error)
     valid = series.notna() & non_error
-    if condition.operator is ComparisonOperator.IN or condition.operator is ComparisonOperator.NOT_IN:
+    if condition.operator in {
+        ComparisonOperator.IN,
+        ComparisonOperator.NOT_IN,
+    }:
         values = [_parse_iso_date(str(item)) for item in condition.values]
         matches = series.isin(values)
         if condition.operator is ComparisonOperator.NOT_IN:

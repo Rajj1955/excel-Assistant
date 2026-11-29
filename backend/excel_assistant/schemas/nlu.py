@@ -7,7 +7,7 @@ from typing import Literal, Union
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from excel_assistant.enums import Decision
+from excel_assistant.enums import Decision, OutputMode
 
 ScalarLiteral = str | int | float | bool | None
 
@@ -454,6 +454,50 @@ class ChartSpec(BaseModel):
     warnings: tuple[str, ...] = ()
 
 
+class PivotValueSpec(BaseModel):
+    """One requested pivot value and its explicit aggregate evidence.
+
+    The field remains an unresolved :class:`DetectedEntity`; the aggregate is
+    ``None`` unless the user stated it. No aggregate is inferred from field
+    type, position or workbook contents.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    field: DetectedEntity
+    function: AggregateFunction | None = None
+
+
+class PivotTotalsSpec(BaseModel):
+    """Explicit totals evidence; ``None`` means the user did not state it."""
+
+    model_config = ConfigDict(frozen=True)
+
+    rows: bool | None = None
+    columns: bool | None = None
+    grand: bool | None = None
+
+
+class PivotSpec(BaseModel):
+    """Structured static-pivot evidence for the planner.
+
+    Every field reference stays an unresolved :class:`DetectedEntity`, and all
+    filters reuse the validated condition contracts. Missing or unsafe evidence
+    is withheld and reported in ``warnings``; the NLU layer never invents a
+    field, aggregate, filter or output mode.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    rows: tuple[DetectedEntity, ...] = ()
+    columns: tuple[DetectedEntity, ...] = ()
+    values: tuple[PivotValueSpec, ...] = ()
+    filters: tuple[ConditionSpec, ...] = ()
+    totals: PivotTotalsSpec = Field(default_factory=PivotTotalsSpec)
+    output_mode: OutputMode | None = None
+    warnings: tuple[str, ...] = ()
+
+
 class CandidateMatch(BaseModel):
     """One candidate considered by the workbook-aware resolver."""
 
@@ -535,6 +579,7 @@ class NLUResult(BaseModel):
     lookup: LookupSpec | None = None
     join: JoinSpec | None = None
     chart: ChartSpec | None = None
+    pivot: PivotSpec | None = None
     resolutions: tuple[ResolvedEntity, ...] = ()
     traces: tuple[ResolutionTrace, ...] = ()
     layer: NLULayer = NLULayer.RULES

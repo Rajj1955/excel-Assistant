@@ -93,6 +93,20 @@ def test_unsupported_maps_to_unsupported_operation(config) -> None:
     assert response.unsupported.required_phase == 1
 
 
+def test_recipe_only_pivot_maps_to_structured_unsupported(config) -> None:
+    decision = _decision(
+        Decision.REJECT,
+        ConfidenceBand.UNSUPPORTED,
+        intent=Intent.PIVOT_SUMMARY,
+        warnings=("unsupported-pivot-output-mode: recipe-only pivots are not supported.",),
+    )
+    response = to_assistant_response(decision, config=config)
+    assert response.status is ResponseStatus.UNSUPPORTED
+    assert response.unsupported is not None
+    assert response.unsupported.operation == "recipe-only-pivot"
+    assert response.unsupported.required_phase == 4
+
+
 def test_phase_gated_maps_to_unsupported_with_intent(config) -> None:
     decision = _decision(
         Decision.REJECT,

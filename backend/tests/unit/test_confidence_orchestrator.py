@@ -20,6 +20,7 @@ from excel_assistant.schemas.confidence import (
 from excel_assistant.schemas.dialogue import ClarificationKind
 from excel_assistant.schemas.nlu import AggregateFunction, Intent
 from excel_assistant.confidence import ConfidenceOrchestrator, to_assistant_response
+from tests.planning_helpers import make_pivot_result
 
 pytestmark = pytest.mark.unit
 
@@ -526,3 +527,69 @@ def test_phase_can_be_raised_for_blocked_future_intent(
     assert decision.band is ConfidenceBand.LOW
     assert decision.band is not ConfidenceBand.UNSUPPORTED
     assert "phase-gated" not in decision.reasons[0]
+
+
+def test_complete_pivot_evidence_proceeds_without_semantic_fallback(
+    make_interpretation, stub_predictor
+) -> None:
+    interpretation = make_interpretation(
+        Intent.PIVOT_SUMMARY,
+        confidence=0.99,
+        pivot=make_pivot_result().pivot,
+        query="sum of salary by department",
+    )
+    predictor = stub_predictor()
+    decision = _orchestrator(
+        interpretation, predictor, phase={"current_phase": 4}
+    ).orchestrate("sum of salary by department")
+
+    assert decision.decision is Decision.PROCEED
+    assert decision.source is ConfidenceSource.RULES
+    assert predictor.calls == []
+
+
+def test_pivot_without_explicit_aggregate_still_clarifies(
+    make_interpretation, stub_predictor
+) -> None:
+    pivot = make_pivot_result(
+        values=(("salary", None),)
+    ).pivot
+    interpretation = make_interpretation(
+        Intent.PIVOT_SUMMARY,
+        confidence=0.99,
+        pivot=pivot,
+        warnings=pivot.warnings,
+    )
+    decision = _orchestrator(
+        interpretation, stub_predictor(), phase={"current_phase": 4}
+    ).orchestrate("pivot salary by department")
+
+    assert decision.decision is Decision.CLARIFY
+    assert decision.result.pivot is not None
+    assert all(item.function is None for item in decision.result.pivot.values)
+
+
+def test_recipe_only_pivot_is_rejected_as_unsupported(
+    make_interpretation, stub_predictor
+) -> None:
+    pivot = make_pivot_result(
+        warnings=(
+            "unsupported-pivot-output-mode: recipe-only pivots are not supported; "
+            "only summary_table output is available. No output mode was selected.",
+        )
+    ).pivot
+    interpretation = make_interpretation(
+        Intent.PIVOT_SUMMARY,
+        confidence=0.99,
+        pivot=pivot,
+        warnings=pivot.warnings,
+    )
+    predictor = stub_predictor()
+    decision = _orchestrator(
+        interpretation, predictor, phase={"current_phase": 4}
+    ).orchestrate("recipe-only pivot of salary by department")
+
+    assert decision.decision is Decision.REJECT
+    assert decision.band is ConfidenceBand.UNSUPPORTED
+    assert any("unsupported-pivot-output-mode" in reason for reason in decision.reasons)
+    assert predictor.calls == []
