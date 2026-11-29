@@ -235,4 +235,3 @@ def test_run_query_returns_structured_error_for_invalid_recipe_suffix(
     assert "safe single-filename" in response.error.message
     assert not resolve_output_path(source, active).exists()
     assert _sha256(source) == before
-
