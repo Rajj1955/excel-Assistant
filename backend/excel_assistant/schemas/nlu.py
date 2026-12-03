@@ -20,6 +20,7 @@ class Intent(StrEnum):
     SORT_ROWS = "sort_rows"
     FORMULA_WRITE = "formula_write"
     SCHEMA_QUERY = "schema_query"
+    PROFILE = "profile"
     LOOKUP = "lookup"
     JOIN = "join"
     CREATE_CHART = "create_chart"
@@ -33,6 +34,7 @@ INTENT_PHASES: dict[Intent, int] = {
     Intent.SORT_ROWS: 1,
     Intent.FORMULA_WRITE: 1,
     Intent.SCHEMA_QUERY: 1,
+    Intent.PROFILE: 1,
     Intent.UNKNOWN: 1,
     Intent.LOOKUP: 2,
     Intent.JOIN: 2,
@@ -103,6 +105,7 @@ class ComparisonOperator(StrEnum):
     BETWEEN = "between"
     IN = "in"
     NOT_IN = "not_in"
+    CONTAINS = "contains"
 
 
 class ReferenceKind(StrEnum):
@@ -498,6 +501,21 @@ class PivotSpec(BaseModel):
     warnings: tuple[str, ...] = ()
 
 
+class ProfileSpec(BaseModel):
+    """Structured person/entity profile evidence for the planner.
+
+    The target stays an unresolved literal: it is a *value* to search for, not
+    a workbook column. The planner chooses a name-like scan column and encodes
+    the profile as an executable ``contains`` predicate so the independent
+    evaluator can search every worksheet for a partial, case-insensitive match.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    target: str = Field(min_length=1)
+    warnings: tuple[str, ...] = ()
+
+
 class CandidateMatch(BaseModel):
     """One candidate considered by the workbook-aware resolver."""
 
@@ -576,6 +594,7 @@ class NLUResult(BaseModel):
     condition_group: ConditionGroup | None = None
     sorts: tuple[SortSpec, ...] = ()
     modifiers: ModifierSpec = Field(default_factory=ModifierSpec)
+    profile: ProfileSpec | None = None
     lookup: LookupSpec | None = None
     join: JoinSpec | None = None
     chart: ChartSpec | None = None

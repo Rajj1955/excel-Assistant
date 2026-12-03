@@ -25,7 +25,11 @@ from excel_assistant.config import AppConfig, ConfidenceConfig, load_config
 from excel_assistant.errors import QueryTooComplexError
 from excel_assistant.nlu.charts import parse_chart_evidence
 from excel_assistant.nlu.conditions import ConditionParseResult, parse_conditions
-from excel_assistant.nlu.entities import EntityExtraction, extract_entities
+from excel_assistant.nlu.entities import (
+    EntityExtraction,
+    extract_entities,
+    extract_profile_evidence,
+)
 from excel_assistant.nlu.joins import parse_join_evidence
 from excel_assistant.nlu.lookups import parse_lookup_evidence
 from excel_assistant.nlu.negation import NegationAnalysis, detect_negation
@@ -40,6 +44,7 @@ from excel_assistant.schemas.nlu import (
     NLULayer,
     NLUResult,
     NegationScope,
+    ProfileSpec,
 )
 
 
@@ -182,6 +187,18 @@ INTENT_RULES: Final[tuple[IntentRule, ...]] = (
         r"\b(?:ascending|descending|asc|desc)\b",
         0.85,
         reason="direction cue",
+    ),
+    # --------------------------------------------------------------- profile
+    _rule(
+        "profile-cue",
+        Intent.PROFILE,
+        r"\b(?:tell\s+me\s+(?:about|of)"
+        r"|(?:show|give)\s+(?:me\s+)?(?:the\s+)?"
+        r"(?:info|information|details?|profile|record|data)\s+"
+        r"(?:for|on|about|of)"
+        r"|(?:profile|details?|info|information)\s+(?:for|on|about|of))\b",
+        0.94,
+        reason="person/entity profile cue",
     ),
     # ---------------------------------------------------------------- filter
     _rule(
@@ -529,12 +546,21 @@ def classify_intent(
     conditions: ConditionParseResult,
     negation: NegationAnalysis,
     config: ConfidenceConfig | None = None,
+    profile: ProfileSpec | None = None,
 ) -> IntentDecision:
     """Choose the winning intent and preserve the alternatives."""
 
     confidence_config = config or ConfidenceConfig()
     unsupported = _UNSUPPORTED_AGGREGATE.search(preprocessed.normalized)
     candidates = _collect_candidates(preprocessed)
+    if profile is None:
+        # A profile cue without a usable target name is not profile evidence;
+        # keep the generic row-listing fallback instead of guessing a person.
+        candidates = tuple(
+            candidate
+            for candidate in candidates
+            if candidate.intent is not Intent.PROFILE
+        )
 
     if unsupported is not None:
         function = unsupported.group(0)
@@ -568,6 +594,7 @@ def classify_intent(
         if candidate.intent in _FUTURE_INTENTS
     ]
     schema = candidate_by_intent.get(Intent.SCHEMA_QUERY)
+    profile_candidate = candidate_by_intent.get(Intent.PROFILE)
 
     if formula is not None and formula.confidence >= 0.95:
         winner = Intent.FORMULA_WRITE
@@ -575,6 +602,8 @@ def classify_intent(
         winner = future_candidates[0].intent
     elif formula is not None:
         winner = Intent.FORMULA_WRITE
+    elif profile_candidate is not None:
+        winner = Intent.PROFILE
     elif schema is not None:
         winner = Intent.SCHEMA_QUERY
     else:
@@ -802,11 +831,13 @@ class RuleEngine:
             negation=negation,
             max_depth=self._config.query.max_parse_depth,
         )
+        profile = extract_profile_evidence(preprocessed)
         decision = classify_intent(
             preprocessed,
             conditions=conditions,
             negation=negation,
             config=self._config.confidence,
+            profile=profile,
         )
         entity_extraction = extract_entities(
             preprocessed,
@@ -882,18 +913,23 @@ class RuleEngine:
 
         # A schema question describes the workbook; it does not filter rows.
         # Suppress condition evidence that the generic clause parser may have
-        # found in phrases such as "which columns are in the sheet".
+        # found in phrases such as "which columns are in the sheet". A profile
+        # request is likewise resolved by the evaluator's all-sheet name search,
+        # so a spurious clause found inside "tell me about <name> in <place>"
+        # must not become an unresolved predicate.
         is_schema = decision.intent is Intent.SCHEMA_QUERY
+        suppress_conditions = is_schema or decision.intent is Intent.PROFILE
         result = NLUResult(
             raw_query=preprocessed.raw,
             preprocessed_query=preprocessed.normalized,
             intent=decision.intent,
             aggregate_function=decision.aggregate_function,
             entities=entity_extraction.entities,
-            conditions=() if is_schema else conditions.conditions,
-            condition_group=None if is_schema else conditions.condition_group,
+            conditions=() if suppress_conditions else conditions.conditions,
+            condition_group=None if suppress_conditions else conditions.condition_group,
             sorts=() if is_schema else entity_extraction.sorts,
             modifiers=modifiers,
+            profile=profile if decision.intent is Intent.PROFILE else None,
             lookup=lookup.spec if lookup is not None else None,
             join=join.spec if join is not None else None,
             chart=chart.spec if chart is not None else None,

@@ -158,6 +158,9 @@ def _params_sufficient(result: NLUResult, intent: Intent | None = None) -> bool:
     target = intent if intent is not None else result.intent
     if target is Intent.SCHEMA_QUERY:
         return True
+    if target is Intent.PROFILE:
+        profile = result.profile
+        return profile is not None and bool(profile.target.strip())
     if target is Intent.UNKNOWN:
         return False
     if target is Intent.AGGREGATE:

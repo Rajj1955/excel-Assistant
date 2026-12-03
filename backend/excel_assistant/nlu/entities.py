@@ -27,6 +27,7 @@ from excel_assistant.schemas.nlu import (
     Intent,
     ModifierSpec,
     NegationScope,
+    ProfileSpec,
     ReferenceKind,
     SortDirection,
     SortSpec,
@@ -183,6 +184,75 @@ _SHEET_TRAILING_STOP: Final[frozenset[str]] = frozenset(
     }
 )
 
+_PROFILE_CUE: Final[re.Pattern[str]] = re.compile(
+    r"\b(?:"
+    r"tell\s+me\s+(?:about|of)"
+    r"|(?:show|give)\s+(?:me\s+)?(?:the\s+)?"
+    r"(?:info|information|details?|profile|record|data)\s+"
+    r"(?:for|on|about|of)"
+    r"|(?:profile|details?|info|information)\s+(?:for|on|about|of)"
+    r")\s+(?P<target>[a-z][a-z0-9'.-]*(?:\s+[a-z][a-z0-9'.-]*){0,3})",
+    re.IGNORECASE,
+)
+
+_PROFILE_TARGET_STOP: Final[frozenset[str]] = frozenset(
+    {
+        "the",
+        "a",
+        "an",
+        "in",
+        "on",
+        "at",
+        "from",
+        "for",
+        "of",
+        "with",
+        "who",
+        "that",
+        "which",
+        "and",
+        "or",
+        "salary",
+        "department",
+        "location",
+        "details",
+        "detail",
+        "info",
+        "information",
+        "profile",
+        "record",
+        "records",
+        "data",
+        "sheet",
+        "sheets",
+        "column",
+        "columns",
+        "field",
+        "fields",
+        "employees",
+        "employee",
+        "customers",
+        "customer",
+        "products",
+        "product",
+        "rows",
+        "row",
+        "records",
+        "record",
+        "people",
+        "person",
+        "staff",
+        "entries",
+        "entry",
+        "items",
+        "item",
+        "values",
+        "value",
+        "numbers",
+        "number",
+    }
+)
+
 _SORT_BY: Final[re.Pattern[str]] = re.compile(
     r"\b(?:sort(?:ed)?|order(?:ed)?|arrange(?:d)?|rank(?:ed)?)\s+"
     r"(?:the\s+)?(?:rows?|records?|data|table|results?|employees?|items?|"
@@ -226,11 +296,52 @@ _EXPLICIT_ROW_COUNT: Final[re.Pattern[str]] = re.compile(
 #: planner binds these values to columns; NLU never names a column it cannot
 #: see. Sheet references and explicit `where` clauses are excluded by callers.
 _AGGREGATE_VALUE_CLAUSE: Final[re.Pattern[str]] = re.compile(
-    r"\b(?:for|in)\s+"
+    r"\b(?:for|in|of)\s+"
     r"(?P<value>[a-z][a-z0-9]*"
     r"(?:\s+(?!in\b|for\b|of\b|on\b|where\b|having\b|with\b|and\b|or\b)"
     r"[a-z][a-z0-9]*){0,3})",
     re.IGNORECASE,
+)
+
+#: A coordinated continuation of the same value list: "Bangalore and Mumbai",
+#: "Ananya Rao, Tara Singh". Only literal-looking phrases are consumed so a
+#: following explicit predicate ("and Month is January") is left untouched.
+_AGGREGATE_VALUE_CONTINUATION: Final[re.Pattern[str]] = re.compile(
+    r"\s*(?:,|;|\band\b|\bor\b|&|\+)\s*"
+    r"(?P<value>[a-z][a-z0-9]*"
+    r"(?:\s+(?!in\b|for\b|of\b|on\b|where\b|having\b|with\b|and\b|or\b|"
+    r"is\b|are\b|was\b|were\b|that\b|who\b|which\b)"
+    r"[a-z][a-z0-9]*){0,3})",
+    re.IGNORECASE,
+)
+
+#: A coordinated continuation whose captured phrase is immediately followed by
+#: a predicate is clause text ("and Month is January"), not another value.
+_AGGREGATE_VALUE_PREDICATE: Final[re.Pattern[str]] = re.compile(
+    r"^(?:is|are|was|were|equals?|not\b|<>|!=|>=|<=|[<>=])",
+    re.IGNORECASE,
+)
+
+#: Predicate function words that signal the continuation is clause text, not a
+#: second literal value.
+_AGGREGATE_VALUE_CONTINUATION_REJECT: Final[frozenset[str]] = frozenset(
+    {
+        "is",
+        "are",
+        "was",
+        "were",
+        "equals",
+        "equal",
+        "not",
+        "than",
+        "then",
+        "where",
+        "having",
+        "whose",
+        "that",
+        "who",
+        "which",
+    }
 )
 
 _AGGREGATE_VALUE_STOP: Final[frozenset[str]] = frozenset(
@@ -272,6 +383,20 @@ _AGGREGATE_VALUE_STOP: Final[frozenset[str]] = frozenset(
         "on",
         "and",
         "or",
+        "employees",
+        "employee",
+        "rows",
+        "row",
+        "records",
+        "record",
+        "people",
+        "person",
+        "staff",
+        "entries",
+        "entry",
+        "items",
+        "item",
+        "data",
     }
 )
 
@@ -442,6 +567,52 @@ def _extract_aggregate_filter_values(
                     confidence=0.9,
                 )
             )
+            # A coordinated list ("Bangalore and Mumbai", "Ananya Rao, Tara
+            # Singh") is one value list anchored to the same column. Keep each
+            # literal as evidence; the planner collapses them into one
+            # membership predicate once the column is bound.
+            cursor = clause.start("value") + len(matched)
+            while True:
+                continuation = _AGGREGATE_VALUE_CONTINUATION.match(text, cursor)
+                if continuation is None:
+                    break
+                next_value, next_is_sheet = _clean_aggregate_value(
+                    continuation.group("value")
+                )
+                if next_value is None or next_is_sheet:
+                    break
+                first_word = next_value.split()[0].casefold()
+                if first_word in _AGGREGATE_VALUE_CONTINUATION_REJECT:
+                    break
+                tail = text[continuation.end() :].lstrip()
+                if _AGGREGATE_VALUE_PREDICATE.match(tail):
+                    # "and Month is January" starts a new predicate clause; it
+                    # is not a second value for the aggregate target.
+                    break
+                relative = continuation.group("value").casefold().find(
+                    next_value.casefold()
+                )
+                if relative < 0:
+                    break
+                next_start = continuation.start("value") + relative
+                next_end = next_start + len(next_value)
+                if _overlaps_any(next_start, next_end, occupied):
+                    break
+                occupied.append((next_start, next_end))
+                next_raw = (
+                    preprocessed.original_text(next_start, next_end) or next_value
+                )
+                entities.append(
+                    _entity(
+                        preprocessed,
+                        kind=EntityKind.VALUE,
+                        start=next_start,
+                        end=next_end,
+                        value=next_raw,
+                        confidence=0.9,
+                    )
+                )
+                cursor = continuation.end()
         break
 
     if not entities:
@@ -792,6 +963,40 @@ def _dedupe_entities(
         seen.add(key)
         output.append(entity)
     return tuple(output)
+
+
+def extract_profile_evidence(preprocessed: PreprocessedQuery) -> ProfileSpec | None:
+    """Return the person/entity name a profile cue refers to.
+
+    The target remains a literal value. No column or sheet is inferred here;
+    the plan-layer chooses a name-like search column and the evaluator searches
+    every worksheet. Trailing clause words are trimmed so "details of Tara in
+    HR" profiles "Tara" instead of inventing a multi-word column.
+    """
+
+    text = preprocessed.normalized
+    for match in _PROFILE_CUE.finditer(text):
+        raw_target = match.group("target")
+        words = raw_target.split()
+        kept: list[str] = []
+        for word in words:
+            token = word.strip(".,;:!?\"'")
+            if not token or token.casefold() in _PROFILE_TARGET_STOP:
+                break
+            kept.append(token)
+            if len(kept) >= 4:
+                break
+        if not kept:
+            continue
+        target = " ".join(kept)
+        start = match.start("target")
+        end = start + len(target)
+        original = preprocessed.original_text(start, end) or target
+        cleaned = original.strip(" .,;:!?")
+        if not cleaned:
+            continue
+        return ProfileSpec(target=cleaned)
+    return None
 
 
 def extract_entities(

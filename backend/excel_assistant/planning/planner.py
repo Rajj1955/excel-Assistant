@@ -20,6 +20,7 @@ from pydantic import ValidationError
 from excel_assistant.config import AppConfig, load_config
 from excel_assistant.enums import Decision, OutputMode
 from excel_assistant.errors import PlanningError
+from excel_assistant.normalization import normalize_header
 from excel_assistant.planning.errors import (
     planning_error,
     take_traces,
@@ -43,6 +44,7 @@ from excel_assistant.schemas.confidence import (
 from excel_assistant.schemas.nlu import (
     AggregateFunction,
     ChartKind,
+    ComparisonOperator,
     ConditionGroup,
     ConditionSpec,
     DetectedEntity,
@@ -90,7 +92,7 @@ from excel_assistant.schemas.planning import (
     PlanStatus,
     PlanningOutcome,
 )
-from excel_assistant.schemas.workbook import ColumnType, WorkbookSchema
+from excel_assistant.schemas.workbook import ColumnMeta, ColumnType, WorkbookSchema
 
 _LOOKUP_WARNING_PREFIXES: Final[tuple[str, ...]] = (
     "ambiguous-lookup-evidence:",
@@ -170,6 +172,7 @@ _SUPPORTED_INTENTS: Final[frozenset[Intent]] = frozenset(
         Intent.SORT_ROWS,
         Intent.FORMULA_WRITE,
         Intent.SCHEMA_QUERY,
+        Intent.PROFILE,
         Intent.LOOKUP,
         Intent.JOIN,
         Intent.CREATE_CHART,
@@ -179,6 +182,52 @@ _SUPPORTED_INTENTS: Final[frozenset[Intent]] = frozenset(
 _CELL_RE: Final[re.Pattern[str]] = re.compile(
     r"^\$?([A-Za-z]{1,3})\$?([1-9][0-9]{0,6})$"
 )
+
+#: Header tokens that denote a person/entity name column. Used only to choose
+#: the workbook column a profile's ``contains`` predicate is bound to; the
+#: evaluator still searches every worksheet for the target.
+_PROFILE_NAME_TOKENS: Final[frozenset[str]] = frozenset(
+    {
+        "name",
+        "person",
+        "people",
+        "employee",
+        "customer",
+        "client",
+        "contact",
+        "salesperson",
+        "member",
+        "user",
+        "owner",
+        "author",
+        "manager",
+        "staff",
+    }
+)
+
+
+def _profile_column(schema: WorkbookSchema) -> ColumnMeta | None:
+    """Choose the text column a profile predicate is expressed against.
+
+    Preference order is deterministic: the first text column whose normalized
+    header contains a name token, then the first text column, then ``None``.
+    A profile never invents a column and never rejects merely because the user
+    did not name one.
+    """
+
+    text_columns = [
+        column
+        for column in schema.iter_columns()
+        if column.data_type is ColumnType.TEXT
+    ]
+    for column in text_columns:
+        header = column.header_normalized or normalize_header(
+            column.header_original or column.key
+        )
+        if _PROFILE_NAME_TOKENS.intersection(header.split()):
+            return column
+    return text_columns[0] if text_columns else None
+
 
 
 def _first_blocker(warnings: tuple[str, ...]) -> str | None:
@@ -449,6 +498,9 @@ class OperationPlanner:
         if intent is Intent.PIVOT_SUMMARY:
             return self._build_pivot_plan(decision, schema)
 
+        if intent is Intent.PROFILE:
+            return self._build_profile_plan(decision, schema)
+
         sheet_hint = self._sheet_hint(result, schema)
         resolver = FieldResolver(
             self.config,
@@ -587,6 +639,63 @@ class OperationPlanner:
             raise with_traces(exc, all_traces) from exc
         except ValidationError as exc:
             raise with_traces(validation_error(exc), all_traces) from exc
+
+    def _build_profile_plan(
+        self,
+        decision: ConfidenceDecision,
+        schema: WorkbookSchema,
+    ) -> tuple[OperationPlan, tuple[ResolutionTrace, ...]]:
+        """Build the all-sheet person/entity profile plan.
+
+        The AST is a normal ``Scan -> Filter -> Emit(TABLE)`` chain whose only
+        predicate is a ``contains`` test against the best name-like column.
+        That column fixes the scan/formula worksheet; the independent evaluator
+        treats the predicate as a directive to search every worksheet with a
+        case-insensitive partial match and return whole records.
+        """
+
+        result = decision.result
+        profile = result.profile
+        if profile is None:
+            raise planning_error(
+                PlanRejectionReason.MISSING_PARAMETER,
+                "a profile request requires a person or entity name",
+                intent=result.intent.value,
+            )
+        column = _profile_column(schema)
+        if column is None:
+            raise planning_error(
+                PlanRejectionReason.MISSING_PARAMETER,
+                "this workbook has no text column to search for a profile",
+                intent=result.intent.value,
+            )
+        field = FieldRef(
+            key=column.key,
+            sheet=column.sheet,
+            header=column.header_original
+            or column.header_normalized
+            or column.key,
+        )
+        condition = Condition(
+            field=field,
+            operator=ComparisonOperator.CONTAINS,
+            value=profile.target,
+        )
+        nodes = (
+            ScanNode(id="scan1", sheet=column.sheet),
+            FilterNode(
+                id="filter1",
+                conditions=(condition,),
+                combine=LogicalCombine.AND,
+            ),
+            EmitNode(id="emit1", kind=EmitKind.TABLE, source_node="filter1"),
+        )
+        plan = OperationPlan(
+            plan_id=self._plan_id(nodes),
+            query=decision.raw_query,
+            nodes=nodes,
+        )
+        return plan, ()
 
     def _build_lookup_plan(
         self,

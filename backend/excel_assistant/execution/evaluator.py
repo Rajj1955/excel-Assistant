@@ -94,6 +94,43 @@ _PIVOT_NO_COLUMN_GROUPS_LABEL = "(no column groups)"
 _CRITERIA_WILDCARDS = frozenset({"*", "?", "~"})
 _CRITERIA_OPERATOR_PREFIXES = ("<>", ">=", "<=", "=", "<", ">")
 
+#: Header tokens that denote a person/entity name column for profile search.
+_PROFILE_NAME_TOKENS = frozenset(
+    {
+        "name",
+        "person",
+        "people",
+        "employee",
+        "customer",
+        "client",
+        "contact",
+        "salesperson",
+        "member",
+        "user",
+        "owner",
+        "author",
+        "manager",
+        "staff",
+    }
+)
+#: Header tokens that denote a money/total column for a transaction summary.
+_PROFILE_REVENUE_TOKENS = frozenset(
+    {
+        "revenue",
+        "amount",
+        "sales",
+        "total",
+        "price",
+        "value",
+        "cost",
+        "income",
+        "spend",
+        "spent",
+    }
+)
+_PROFILE_SUMMARY_COUNT = 5
+
+
 
 def _has_excel_criteria_syntax(text: str) -> bool:
     if any(char in text for char in _CRITERIA_WILDCARDS):
@@ -250,7 +287,9 @@ def evaluate_plan(
             if isinstance(node, ScanNode):
                 state.frames[node.id] = state.frame
             elif isinstance(node, FilterNode):
-                current = _source_frame(state, node.id, getattr(node, "source_node", None))
+                current = _source_frame(
+                    state, node.id, getattr(node, "source_node", None)
+                )
                 mask = _filter_mask(state, node, current)
                 state.frames[node.id] = current.loc[mask].reset_index(drop=True)
             elif isinstance(node, AggregateNode):
@@ -1817,6 +1856,16 @@ def _compare_literal(condition: Condition, series: pd.Series) -> pd.Series:
         matches = folded.isin(values)
         if operator is ComparisonOperator.NOT_IN:
             return non_error & ~matches
+        return valid & matches
+    if condition.operator is ComparisonOperator.CONTAINS:
+        pattern = condition.value
+        if not isinstance(pattern, str):
+            raise ExecutionError(
+                f"contains operator requires a string value, got {type(condition.value)}",
+                details={"field": condition.field.key},
+            )
+        # Case-insensitive partial match using pandas str.contains
+        matches = series.astype(str).str.contains(pattern, case=False, na=False)
         return valid & matches
     if condition.value is None:
         raise ExecutionError(
