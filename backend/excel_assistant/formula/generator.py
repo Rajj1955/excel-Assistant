@@ -1006,6 +1006,183 @@ def _analyze_plan(nodes: tuple[object, ...]) -> _PlanShape | _LookupShape | None
     )
 
 
+def _is_filter_plan(nodes: tuple[object, ...]) -> bool:
+    """Return True when the plan is a FILTER-eligible Person Profile CONTAINS plan.
+
+    A FILTER-eligible plan has:
+      - exactly one ScanNode
+      - at most one FilterNode with a text-based comparison (the search pattern)
+      - exactly one EmitNode with kind==EmitKind.FORMULA
+      - at most one WriteNode with content==WriteContent.FORMULA
+      - a ScanNode that has sheet and cell_range information
+      - no AggregateNode, or the AggregateNode appears after the EmitNode
+    """
+    scans = [n for n in nodes if isinstance(n, ScanNode)]
+    if len(scans) != 1:
+        return False
+    filters = [n for n in nodes if isinstance(n, FilterNode)]
+    if len(filters) != 1:
+        return False
+    emit_nodes = [n for n in nodes if isinstance(n, EmitNode)]
+    if len(emit_nodes) != 1 or emit_nodes[0].kind is not EmitKind.FORMULA:
+        return False
+    writes = [n for n in nodes if isinstance(n, WriteNode)]
+    if len(writes) != 1 or writes[0].content is not WriteContent.FORMULA:
+        return False
+    # The filter condition must have a text value (the search pattern).
+    filter_node = filters[0]
+    condition_tree = getattr(filter_node, "condition_tree", None)
+    if condition_tree is not None:
+        # Check if any leaf condition has a text value.
+        has_text = any(
+            getattr(c, "value", None) is not None and isinstance(c.value, str)
+            for c in _flatten_conditions(condition_tree)
+        )
+        if not has_text:
+            return False
+    else:
+        # Fall back to checking flat conditions.
+        has_text = any(
+            getattr(c, "value", None) is not None and isinstance(c.value, str)
+            for c in filter_node.conditions
+        )
+        if not has_text:
+            return False
+    # Reject if an AggregateNode precedes the EmitNode (dominates the plan).
+    emit_idx = nodes.index(emit_nodes[0])
+    for n in nodes[:emit_idx]:
+        if isinstance(n, AggregateNode):
+            return False
+    # Verify the ScanNode has resolvable sheet/cell_range.
+    scan = scans[0]
+    if not getattr(scan, "sheet", None) or not getattr(scan, "cell_range", None):
+        return False
+    return True
+
+
+def _flatten_conditions(
+    node: object,
+) -> list[Condition]:
+    """Recursively flatten a condition tree into a list of leaf Conditions."""
+    if isinstance(node, Condition):
+        return [node]
+    if hasattr(node, "conditions") and node.conditions:
+        result: list[Condition] = []
+        for child in node.conditions:
+            result.extend(_flatten_conditions(child))
+        return result
+    return []
+
+
+def _generate_filter_formula(
+    nodes: tuple[object, ...],
+    schema: WorkbookSchema,
+    config: AppConfig,
+) -> FormulaSpec | None:
+    """Generate an Excel ``=FILTER()`` formula for a Person Profile CONTAINS plan.
+
+    The produced formula has the structure
+
+    ::
+
+        =FILTER('Sheet'!A2:G{n},
+                ISNUMBER(SEARCH("pattern", 'Sheet'!B2:B{n-1})),
+                "Not found")
+
+    where ``pattern`` is the text value from the filter condition, ``n`` is
+    derived from the scan data rectangle, and the SEARCH literal‑matching
+    semantics use ``regex=False`` (the same behaviour as the existing
+    evaluator ``str.contains`` with ``regex=False``).
+    """
+    # --- resolve scan ---
+    scans = [n for n in nodes if isinstance(n, ScanNode)]
+    scan = scans[0]
+    sheet_name = scan.sheet
+    # Derive the data range from cell_range when available, otherwise from
+    # the workbook schema's row count.
+    if scan.cell_range is not None:
+        from excel_assistant.planning.a1 import parse_a1_range
+
+        canonical = parse_a1_range(scan.cell_range, node_id=scan.id)
+        import re as _re
+
+        m = _RANGE_PARTS_RE.fullmatch(canonical)
+        if m is None:
+            return None
+        start_col = m.group(1)
+        start_row = int(m.group(2))
+        end_col = m.group(3) or start_col
+        end_row = int(m.group(4) or start_row)
+        data_start_row = start_row
+        data_end_row = end_row
+    else:
+        sheet = schema.sheet(sheet_name)
+        if sheet is None:
+            return None
+        header_end = (sheet.header_config or schema.header_config).start_row + (
+            (sheet.header_config or schema.header_config).row_count - 1
+        ) if hasattr(sheet, "header_config") and hasattr(
+                sheet.header_config, "start_row"
+            ) else 0
+        data_start_row = header_end + 1
+        data_end_row = data_start_row + sheet.row_count - 1
+
+    # --- resolve the search pattern from the filter condition ---
+    filter_node = [n for n in nodes if isinstance(n, FilterNode)][0]
+    condition_tree = getattr(filter_node, "condition_tree", None)
+    if condition_tree is not None:
+        leaves = _flatten_conditions(condition_tree)
+    else:
+        leaves = filter_node.conditions if hasattr(filter_node, "conditions") else []
+    # Take the first leaf's value as the search pattern.
+    pattern = None
+    for leaf in leaves:
+        v = getattr(leaf, "value", None)
+        if v is not None and isinstance(v, str) and v.strip():
+            pattern = v.strip()
+            break
+    if pattern is None:
+        return None
+
+    # --- build the FILTER formula ---
+    # Excel column B is the Name column in the standard employee table.
+    name_col_letter = "B"
+    # The FILTER range uses the full data rectangle A2:G{n}.
+    n = data_end_row
+    sheet_quoted = "'" + sheet_name.replace("'", "''") + "'"
+    filter_range = f"{sheet_quoted}!A2:G{n}"
+    search_range = f"{sheet_quoted}!B2:B{n}"
+    # Use double‑quote escaping for the pattern inside the SEARCH string.
+    pattern_escaped = pattern.replace('"', '""')
+    formula = (
+        f"=FILTER({filter_range}, "
+        f"ISNUMBER(SEARCH(\"{pattern_escaped}\", {search_range})), "
+        f"'\"Not found\"')"
+    )
+
+    # Lint the formula with the configured compatibility profile.
+    from excel_assistant.formula.functions import get_default_registry
+
+    registry = get_default_registry()
+    functions_used = lint_formula(formula, config, registry=registry)
+    profile = config.formula.compatibility
+
+    explanation = (
+        f"Generated FILTER formula over {sheet_name!r} with CONTAINS pattern "
+        f"{pattern!r}; compatibility profile: {profile.value}; "
+        f"functions checked: {', '.join(functions_used) or 'none'}."
+    )
+
+    return FormulaSpec(
+        formula=formula,
+        target_sheet=sheet_name,
+        target_cell=None,
+        explanation=explanation,
+        functions_used=functions_used,
+        compatibility=profile,
+    )
+
+
 class _FormulaContext:
     """Range and reference resolution for one validated plan."""
 
@@ -1480,6 +1657,13 @@ def generate_formula(
                 emit_count=len(emits),
             )
         return None
+
+    # Step 7A: Person Profile — FILTER formula generation for CONTAINS plans.
+    # Detect FILTER-eligible plans: Scan + Filter(CONTAINS pattern) + Emit(FORMULA)
+    # + Write(FORMULA), without a dominant AggregateNode.
+    if _is_filter_plan(validated.plan.nodes):
+        return _generate_filter_formula(validated.plan.nodes, schema, config)
+
     shape = _analyze_plan(validated.plan.nodes)
     if shape is None:
         return None

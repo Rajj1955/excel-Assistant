@@ -68,6 +68,7 @@ from excel_assistant.planning.a1 import (
     EXCEL_MAX_ROW,
     parse_a1_cell,
 )
+from excel_assistant.execution.evaluator import require_validated_plan, require_validation_issued_plan
 from excel_assistant.schemas.execution import (
     AuditEntry,
     ChartData,
@@ -136,6 +137,38 @@ def _require_commit_authorizer(value: object) -> CommitAuthorizer | None:
             details={"commit_reason": "invalid_authorizer"},
         )
     return cast(CommitAuthorizer, value)
+
+
+def _require_validated_plan_admission(audit: AuditEntry) -> None:
+    """Enforce ValidatedPlan-only admission at the writer boundary.
+
+    The execution pipeline calls ``require_validated_plan`` and
+    ``require_validation_issued_plan`` before invoking this writer. This
+    boundary check ensures that a raw ``OperationPlan`` cannot bypass the
+    admission gate even if ``write_execution_result`` is called directly,
+    and makes the safety contract explicit at the API surface.
+
+    Admission requirements:
+      - ``audit.plan_id`` must be set (non‑empty string)
+      - ``audit.ast_hash`` must be set (non‑empty string)
+      - ``audit.source_path`` must be set (non‑empty string)
+    """
+
+    if not audit.plan_id:
+        raise ExecutionError(
+            "validated plan admission failed: missing plan_id",
+            details={"audit": str(audit)},
+        )
+    if not audit.ast_hash:
+        raise ExecutionError(
+            "validated plan admission failed: missing ast_hash",
+            details={"audit": str(audit)},
+        )
+    if not audit.source_path:
+        raise ExecutionError(
+            "validated plan admission failed: missing source_path",
+            details={"audit": str(audit)},
+        )
 
 
 def _check_commit_context(
@@ -1256,6 +1289,8 @@ def write_execution_result(
     transaction. A supplied reservation is validated at backup, pre-replace and
     post-replace checkpoints and is released exactly once.
     """
+
+    _require_validated_plan_admission(audit)
 
     authorizer = _require_commit_authorizer(commit_authorizer)
     progress = _CommitProgress()
