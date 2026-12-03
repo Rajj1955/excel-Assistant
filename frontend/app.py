@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -26,14 +27,22 @@ from excel_assistant.schemas.api import AssistantResponse, ResponseStatus
 from excel_assistant.schemas.workbook import HeaderMode
 from frontend.service import (
     FrontendError,
+    build_clarification_answer,
     build_header_config,
+    cancel_clarification,
+    commit_status,
+    commit_status_label,
     execution_data,
     formula_display,
+    new_resume_store,
     new_workspace,
     output_attachment,
     prepare_workbook,
-    response_json,
+    resume_descriptor,
     run_assistant,
+    safe_details,
+    safe_error_details,
+    safe_response_json,
     schema_columns,
     status_label,
     table_records,
@@ -47,6 +56,17 @@ _QUERY_PLACEHOLDER = (
 )
 
 
+def _rotate_resume_state() -> None:
+    """Start a new pending lifecycle; old bearer handles cannot be reused."""
+
+    st.session_state["resume_store"] = new_resume_store()
+    st.session_state["resume_binding_id"] = f"upload-{uuid4().hex[:12]}"
+    st.session_state["pending_descriptor"] = None
+    st.session_state["pending_submission"] = None
+    st.session_state["resume_request"] = None
+    st.session_state["resume_in_flight"] = False
+
+
 def _ensure_state() -> None:
     if "workspace" not in st.session_state:
         st.session_state["workspace"] = str(new_workspace())
@@ -56,11 +76,54 @@ def _ensure_state() -> None:
         st.session_state["response"] = None
     if "last_query" not in st.session_state:
         st.session_state["last_query"] = ""
+    if "resume_store" not in st.session_state:
+        st.session_state["resume_store"] = new_resume_store()
+    if "resume_binding_id" not in st.session_state:
+        st.session_state["resume_binding_id"] = f"upload-{uuid4().hex[:12]}"
+    for key in ("pending_descriptor", "pending_submission", "resume_request"):
+        if key not in st.session_state:
+            st.session_state[key] = None
+    if "resume_in_flight" not in st.session_state:
+        st.session_state["resume_in_flight"] = False
+    if "new_query_claimed" not in st.session_state:
+        st.session_state["new_query_claimed"] = False
 
 
 def _clear_result() -> None:
     st.session_state["response"] = None
     st.session_state["last_query"] = ""
+    _rotate_resume_state()
+
+
+def _claim_new_query() -> None:
+    """A fresh query supersedes any pending answer before it can be replayed."""
+
+    st.session_state["new_query_claimed"] = True
+    st.session_state["pending_descriptor"] = None
+    st.session_state["pending_submission"] = None
+    st.session_state["resume_request"] = None
+
+
+def _claim_quick_reply(value: str, pending_id: str) -> None:
+    """Claim one quick reply before Streamlit reruns the script."""
+
+    if st.session_state.get("new_query_claimed"):
+        return
+    if st.session_state.get("pending_submission") is not None:
+        return
+    descriptor = st.session_state.get("pending_descriptor")
+    if descriptor is None or descriptor.pending_id != pending_id:
+        return
+    st.session_state["pending_submission"] = {
+        "value": value,
+        "pending_id": pending_id,
+    }
+
+
+def _clear_pending_answer() -> None:
+    st.session_state["pending_descriptor"] = None
+    st.session_state["pending_submission"] = None
+    st.session_state["resume_request"] = None
 
 
 def _render_warnings(response: AssistantResponse) -> None:
@@ -72,9 +135,29 @@ def _render_warnings(response: AssistantResponse) -> None:
 
 
 def _render_clarification(response: AssistantResponse) -> None:
+    descriptor = resume_descriptor(response)
+    if (
+        descriptor is not None
+        and not descriptor.allow_free_text
+        and response.quick_replies
+    ):
+        st.markdown("**Choose a backend-provided option**")
+        for index, reply in enumerate(response.quick_replies):
+            st.button(
+                reply.label,
+                key=f"quick_reply_{descriptor.pending_id}_{index}",
+                on_click=_claim_quick_reply,
+                args=(reply.value, descriptor.pending_id),
+            )
+        st.caption(
+            "Only the server's exact quick replies may be submitted. "
+            "Free-text resume is not supported."
+        )
+        return
+
     st.caption(
-        "The one-shot library facade cannot resume a clarification action. "
-        "Rephrase the request in the query box and run it again."
+        "This clarification has no resumable quick reply. Rephrase the request "
+        "in the query box and run it again."
     )
     if response.quick_replies:
         st.markdown("**Backend suggestions**")
@@ -101,7 +184,7 @@ def _render_error(response: AssistantResponse) -> None:
     st.caption(f"Error code: `{error.code}`")
     if error.details:
         with st.expander("Error details"):
-            st.json(error.details)
+            st.json(safe_error_details(error))
 
 
 def _render_success(response: AssistantResponse) -> None:
@@ -152,7 +235,7 @@ def _render_success(response: AssistantResponse) -> None:
         )
 
     if execution is None and not columns and response.data:
-        st.json(response.data)
+        st.json(safe_details(response.data))
 
 
 def _render_details(response: AssistantResponse) -> None:
@@ -191,7 +274,13 @@ def _render_details(response: AssistantResponse) -> None:
             st.json(audit)
 
     with st.expander("Raw response"):
-        st.code(response_json(response), language="json")
+        st.code(safe_response_json(response), language="json")
+
+
+def _render_commit_status(response: AssistantResponse) -> None:
+    status = commit_status(response)
+    if status is not None:
+        st.caption(f"Commit status: {commit_status_label(status)}")
 
 
 def _render_response(response: AssistantResponse) -> None:
@@ -211,6 +300,7 @@ def _render_response(response: AssistantResponse) -> None:
         st.error(f"{label}: {response.message}")
 
     _render_warnings(response)
+    _render_commit_status(response)
 
     if response.status is ResponseStatus.CLARIFICATION_REQUIRED:
         _render_clarification(response)
@@ -222,6 +312,94 @@ def _render_response(response: AssistantResponse) -> None:
         _render_success(response)
 
     _render_details(response)
+
+
+def _submit_pending_answer(
+    config: Any,
+    uploaded: Any,
+    submission: dict[str, str],
+) -> None:
+    """Submit one claimed quick reply through the CP5 facade only."""
+
+    descriptor = st.session_state.get("pending_descriptor")
+    request = st.session_state.get("resume_request")
+    active = st.session_state.get("response")
+    active_descriptor = (
+        resume_descriptor(active) if isinstance(active, AssistantResponse) else None
+    )
+    if (
+        descriptor is None
+        or request is None
+        or active_descriptor is None
+        or active_descriptor != descriptor
+        or descriptor.session_id != st.session_state["session_id"]
+        or descriptor.binding_id != st.session_state["resume_binding_id"]
+    ):
+        st.error("That clarification is no longer active for this session and upload.")
+        _clear_pending_answer()
+        return
+    if uploaded is None:
+        st.error("Upload the same workbook again before answering.")
+        _clear_pending_answer()
+        return
+
+    value = submission.get("value", "")
+    allowed = {reply.value for reply in active.quick_replies}
+    if value not in allowed:
+        st.error("That option was not offered by the backend.")
+        _clear_pending_answer()
+        return
+    if value == "cancel":
+        try:
+            cancelled = cancel_clarification(
+                descriptor,
+                st.session_state["resume_store"],
+                binding_id=st.session_state["resume_binding_id"],
+            )
+        except Exception:
+            cancelled = False
+        st.session_state["response"] = None
+        st.session_state["last_query"] = ""
+        _rotate_resume_state()
+        if cancelled:
+            st.info(
+                "Clarification cancelled. The initial query ran, but no "
+                "follow-up resume or workbook commit was performed."
+            )
+        else:
+            st.warning(
+                "Could not confirm cancellation of the pending clarification. "
+                "No follow-up resume or workbook commit was performed."
+            )
+        return
+
+    try:
+        workbook_path = prepare_workbook(
+            uploaded.getvalue(),
+            uploaded.name,
+            st.session_state["workspace"],
+        )
+        answer = build_clarification_answer(descriptor, value)
+        with st.spinner("Resuming the offline pipeline..."):
+            result = run_assistant(
+                request["query"],
+                workbook_path,
+                write_policy=request["write_policy"],
+                header_config=request["header_config"],
+                session_id=descriptor.session_id,
+                config=config,
+                clarification_answer=answer,
+                resume_store=st.session_state["resume_store"],
+                binding_id=descriptor.binding_id,
+            )
+        st.session_state["response"] = result
+        st.session_state["last_query"] = request["query"]
+    except (FrontendError, ValueError, OSError) as exc:
+        st.error(str(exc))
+    except Exception:  # pragma: no cover - defensive UI guard
+        st.error("The clarification could not be resumed.")
+    finally:
+        _clear_pending_answer()
 
 
 def main() -> None:
@@ -335,6 +513,7 @@ def main() -> None:
         "Run query",
         type="primary",
         key="run_query",
+        on_click=_claim_new_query,
     )
 
     if run_clicked:
@@ -343,6 +522,7 @@ def main() -> None:
         elif not query.strip():
             st.error("Enter a query first.")
         else:
+            _rotate_resume_state()
             try:
                 header_config = build_header_config(
                     start_row=int(header_start),
@@ -363,9 +543,21 @@ def main() -> None:
                         header_config=header_config,
                         session_id=st.session_state["session_id"],
                         config=config,
+                        resume_store=st.session_state["resume_store"],
+                        binding_id=st.session_state["resume_binding_id"],
                     )
                 st.session_state["response"] = response
                 st.session_state["last_query"] = query.strip()
+                descriptor = resume_descriptor(response)
+                if descriptor is None:
+                    _clear_pending_answer()
+                else:
+                    st.session_state["pending_descriptor"] = descriptor
+                    st.session_state["resume_request"] = {
+                        "query": query.strip(),
+                        "write_policy": policy,
+                        "header_config": header_config,
+                    }
             except FrontendError as exc:
                 st.session_state["response"] = None
                 st.error(str(exc))
@@ -375,10 +567,20 @@ def main() -> None:
             except OSError as exc:
                 st.session_state["response"] = None
                 st.error(f"Could not prepare the workbook: {exc}")
-            except Exception as exc:  # pragma: no cover - defensive UI guard
+            except Exception:  # pragma: no cover - defensive UI guard
                 st.session_state["response"] = None
+                _rotate_resume_state()
                 st.error("The query failed unexpectedly.")
-                st.exception(exc)
+
+    st.session_state["new_query_claimed"] = False
+    if not run_clicked:
+        submission = st.session_state.pop("pending_submission", None)
+        if submission is not None and not st.session_state["resume_in_flight"]:
+            st.session_state["resume_in_flight"] = True
+            try:
+                _submit_pending_answer(config, uploaded, submission)
+            finally:
+                st.session_state["resume_in_flight"] = False
 
     response = st.session_state.get("response")
     if isinstance(response, AssistantResponse):

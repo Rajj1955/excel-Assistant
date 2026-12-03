@@ -135,7 +135,13 @@ def test_service_module_is_streamlit_free_and_calls_run_query_once() -> None:
         and node.module == "excel_assistant.pipeline"
     ]
     assert len(pipeline_from_imports) == 1
-    assert [alias.name for alias in pipeline_from_imports[0].names] == ["run_query"]
+    # The public facade also exposes the pure clarification-cancellation
+    # lifecycle used by the Streamlit cancel button. It is not a second
+    # execution path: only ``run_query`` may execute the assistant.
+    assert [alias.name for alias in pipeline_from_imports[0].names] == [
+        "cancel_clarification",
+        "run_query",
+    ]
     assert not any(
         isinstance(node, ast.Import)
         and any(

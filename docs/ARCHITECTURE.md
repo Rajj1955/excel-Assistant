@@ -33,7 +33,7 @@ User Input
 | `formula/` | Function metadata, AST → formula string, lint | execute anything or write files |
 | `execution/` | Independent evaluation, preflight, safe writing, validation | import `nlu`, accept a raw plan or be a pipeline facade |
 | `pipeline.py` | One end-to-end library facade and the CLI `run` surface | re-interpret the query, bypass the validated hand-off or add a web framework |
-| `dialogue/` | Clarification state and resume flows | invent resolutions |
+| `dialogue/` | Clarification contracts; resume flows are deferred | invent resolutions |
 | `training/` | Offline training and evaluation | run at request time |
 
 ## Invariants
@@ -46,8 +46,9 @@ User Input
 3. **No guessing.** Any multi-candidate resolution yields a clarification.
 4. **Range beats column.** Explicit ranges are applied at `Scan` before any
    column reference.
-5. **Phase gating.** All Phase 1–4 node types are declared now; only the
-   configured phase executes. Unsupported nodes raise a structured
+5. **Phase gating.** Phase 1–4 node types are implemented and declared; only
+   the configured phase executes. Chart nodes require phase 3 and pivot nodes
+   require phase 4. Unsupported nodes raise a structured
    `UnsupportedOperationError`.
 6. **Provenance.** Written formulas, independently computed values and Excel
    recalculation state are separate fields that are never conflated.
@@ -315,13 +316,23 @@ ConfidenceDecision (rules PROCEED only) + WorkbookSchema + AppConfig
   tests forbid execution/formula/workbook-writer imports, hidden file writes,
   formula-string literals and a private AST vocabulary inside `planning/`.
 * Phase 3 charts (3A and 3B) use the canonical `Scan -> Chart` shape. `ChartNode`
-  is admitted only when the configured phase is 3 or later; `PivotNode` remains
-  blocked in every phase. Validation requires exactly one terminal chart node,
-  a supported type (`BAR`/`COLUMN`/`LINE`/`PIE`/`DOUGHNUT`/`AREA`), one category
-  field, distinct numeric value fields, and all fields bound to the scan
-  worksheet. `PIE` and `DOUGHNUT` require one value field; `AREA` accepts
-  multiple. `SCATTER` and bubble requests are withheld before planning and are
-  never substituted.
+  is admitted only when the configured phase is 3 or later. Validation requires
+  exactly one terminal chart node, a supported type
+  (`BAR`/`COLUMN`/`LINE`/`PIE`/`DOUGHNUT`/`AREA`), one category field, distinct
+  numeric value fields, and all fields bound to the scan worksheet. `PIE` and
+  `DOUGHNUT` require one value field; `AREA` accepts multiple. `SCATTER` and
+  bubble requests are withheld before planning and are never substituted.
+* Phase 4 static pivots use the canonical `Scan -> Pivot` terminal shape.
+  `PivotNode` is admitted only at phase 4. Validation requires exactly one
+  pivot node and one scan node, at least one row field and one value field, all
+  fields bound to the scan sheet, unique structural roles and value aliases, no
+  aggregate-referencing filters, only `SUM`/`COUNT`/`AVERAGE`/`MIN`/`MAX`, and
+  numeric value fields for every aggregate except `COUNT`. `RECIPE_ONLY` output
+  is rejected; only `SUMMARY_TABLE` is executable. The evaluator groups cached
+  values in first-seen order, keeps blanks, errors and missing values distinct,
+  applies validated filters and totals, enforces `phase.pivot_cell_cap` (default
+  50,000 summary cells), and rejects a grand-total cross-check mismatch. Pivot
+  plans bypass formula generation and recalculation validation.
 * Formula generation, independent evaluation and safe writing are implemented in
   Step 7. Every public execution entry point calls `require_validated_plan()` or
   `validated_plan_from_outcome()`; raw `OperationPlan` objects, dictionaries and
@@ -368,11 +379,19 @@ status:
   marker and header row all identify a generated chart helper; a genuine user
   worksheet is preserved and the write fails safely. Phase gating still returns
   `unsupported` from the orchestration layer before any workbook is opened.
+* Phase 4 pivot plans likewise bypass formula generation and recalculation.
+  `data["execution"]["pivot"]` carries `PivotArtifact` placement, counts and
+  hashes matching the generated helper worksheet and the versioned
+  `PivotRecipe` sidecar. The writer records provenance on both files, holds an
+  advisory lock for the output pair, journals interrupted commits, and restores
+  or quarantines artifacts under defined recovery rules.
 
 See [`CHECKPOINT_H.md`](CHECKPOINT_H.md) for the approved facade,
-[`STEP8_1_HARDENING.md`](STEP8_1_HARDENING.md) for the post-approval fixes, and
+[`STEP8_1_HARDENING.md`](STEP8_1_HARDENING.md) for the post-approval fixes,
 [`CHECKPOINT_3A.md`](CHECKPOINT_3A.md) for the historical Phase 3A
-implementation map, superseded by Phase 3B for current chart scope.
+implementation map, superseded by Phase 3B for current chart scope, and
+[`PHASE4_STATIC_PIVOTS.md`](PHASE4_STATIC_PIVOTS.md) for the shipped Phase 4
+static-pivot contract and verification evidence.
 
 ## Contracts (Step 1, exercised by Steps 2-4)
 
@@ -385,10 +404,11 @@ implementation map, superseded by Phase 3B for current chart scope.
   `ResolutionTrace`, `ConfidenceReport`, `NLUOutcome`.
 * `plan.py` — complete Phase 1–4 AST vocabulary, `validate_phase`,
   deterministic `content_hash`.
-* `dialogue.py` — exact HITL clarification payload and immutable session state.
+* `dialogue.py` — exact HITL clarification payload, quick replies and immutable
+  session-state contracts; no resume engine is implemented at this baseline.
 * `execution.py` — `WritePolicy`-aware results, `FidelityReport`,
-  `SourceIntegrityReport`, audit entries, `ChartData`/`ChartSeries` and
-  `ChartArtifact`.
+  `SourceIntegrityReport`, audit entries, `ChartData`/`ChartSeries`,
+  `ChartArtifact`, `PivotData`, `PivotRecipe` and `PivotArtifact`.
 * `api.py` — one response envelope: `ok`, `clarification_required`,
   `unsupported`, `error`.
 * `training.py` — versioned `IntentModelMetadata`, `IntentEvaluationReport`,
@@ -408,4 +428,5 @@ implementation map, superseded by Phase 3B for current chart scope.
 | H | End-to-end and performance - Step 8, complete and approved |
 | H.1 | Response contract and reliability hardening - Step 8.1, complete |
 | 3A | Deterministic static bar/column/line charts - historical implementation checkpoint; superseded by 3B |
-| 3B | Deterministic static bar/column/line/pie/doughnut/area charts - final audit complete; commit pending explicit approval |
+| 3B | Deterministic static bar/column/line/pie/doughnut/area charts - complete; committed at `4de2349b52de969ba0eb8238823e063ee9f2506f` |
+| 4 | Deterministic static summary-table pivots plus a versioned `PivotRecipe` - complete; committed at `f48bfa500769206f69c45fa098caf508c894ee9f` with follow-up `d19c96145ae510b3976199c482c2c827a228d573` |

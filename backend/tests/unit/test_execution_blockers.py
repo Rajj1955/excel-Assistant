@@ -237,12 +237,12 @@ def test_actual_mutation_before_writer_open_is_rejected(
     plan = _plan(config, schema)
     original_open = open_workbook_source
 
-    def mutate_then_open(path: Path):
+    def mutate_then_open(path: Path, *, config=None):  # type: ignore[no-untyped-def]
         workbook = load_workbook(path)
         workbook["Employees"]["A2"] = 123456
         workbook.save(path)
         workbook.close()
-        return original_open(path)
+        return original_open(path, config=config)
 
     monkeypatch.setattr(
         "excel_assistant.execution.writer.open_workbook_source", mutate_then_open

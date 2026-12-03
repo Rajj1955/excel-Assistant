@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from typing import Any
 
 from pydantic import ValidationError
@@ -146,6 +147,16 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     run_parser.add_argument("--no-fill-forward", action="store_true")
     run_parser.add_argument("--sample-limit", type=int, default=5)
+    run_parser.add_argument(
+        "--interactive-clarify",
+        action="store_true",
+        help="answer an eligible clarification in this process using quick replies",
+    )
+    run_parser.add_argument(
+        "--answer",
+        default=None,
+        help="server-provided quick-reply value to use with --interactive-clarify",
+    )
     return parser
 
 
@@ -167,6 +178,60 @@ def _report_summary(report: Any) -> dict[str, Any]:
         "notes",
     )
     return {key: payload.get(key) for key in keys}
+
+
+def _run_descriptor(response: Any) -> Any | None:
+    """Read a CP5 descriptor without exposing or extending the CLI protocol."""
+
+    from excel_assistant.schemas.dialogue import ResumeDescriptor
+
+    context = response.data.get("context")
+    if not isinstance(context, dict):
+        return None
+    descriptor = context.get("resume")
+    if not isinstance(descriptor, dict):
+        return None
+    try:
+        return ResumeDescriptor.model_validate(dict(descriptor))
+    except (TypeError, ValueError):
+        return None
+
+
+def _choose_quick_reply(response: Any, supplied: str | None) -> str | None:
+    """Select only an exact server-provided quick-reply value."""
+
+    values = [reply.value for reply in response.quick_replies]
+    if supplied is not None:
+        if supplied not in values:
+            raise ValueError(f"answer must be one of: {', '.join(values)}")
+        return supplied
+
+    print(json.dumps({
+        "message": response.message,
+        "quick_replies": [
+            {"label": reply.label, "value": reply.value}
+            for reply in response.quick_replies
+        ],
+    }, indent=2, ensure_ascii=False), file=sys.stderr)
+    try:
+        choice = input("Quick-reply value (blank cancels): ").strip()
+    except (EOFError, KeyboardInterrupt):
+        return None
+    if not choice:
+        return None
+    if choice not in values:
+        raise ValueError(f"answer must be one of: {', '.join(values)}")
+    return choice
+
+
+def _print_run_response(response: Any) -> None:
+    """Print a response envelope with token-like fields redacted."""
+
+    from excel_assistant.schemas.api import redacted_response_payload
+
+    print(
+        json.dumps(redacted_response_payload(response), indent=2, ensure_ascii=False)
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -443,15 +508,85 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 2
 
-        response = run_query(
-            args.query,
-            args.workbook,
-            session_id=args.session_id,
-            write_policy=args.write_policy,
-            header_config=header_config,
-            sample_limit=args.sample_limit,
-        )
-        print(json.dumps(response.model_dump(mode="json"), indent=2, ensure_ascii=False))
+        kwargs: dict[str, Any] = {
+            "session_id": args.session_id,
+            "write_policy": args.write_policy,
+            "header_config": header_config,
+            "sample_limit": args.sample_limit,
+        }
+        resume_store = None
+        binding_id = None
+        if args.interactive_clarify:
+            import secrets
+
+            from excel_assistant.resume_store import ResumeStore
+
+            resume_store = ResumeStore()
+            binding_id = f"cli-{secrets.token_hex(8)}"
+            active_config = load_config()
+            kwargs.update(
+                config=active_config,
+                resume_store=resume_store,
+                binding_id=binding_id,
+            )
+
+        response = run_query(args.query, args.workbook, **kwargs)
+        if (
+            args.interactive_clarify
+            and response.status is ResponseStatus.CLARIFICATION_REQUIRED
+        ):
+            descriptor = _run_descriptor(response)
+            if (
+                descriptor is not None
+                and not descriptor.allow_free_text
+                and response.quick_replies
+            ):
+                try:
+                    value = _choose_quick_reply(response, args.answer)
+                except ValueError as exc:
+                    print(
+                        json.dumps(
+                            {"code": "validation_error", "message": str(exc)},
+                            indent=2,
+                            ensure_ascii=False,
+                        )
+                    )
+                    return 2
+                if value is None or value == "cancel":
+                    print(
+                        json.dumps(
+                            {
+                                "cancelled": True,
+                                "message": (
+                                    "Clarification cancelled. The initial query ran, "
+                                    "but no follow-up resume or workbook commit "
+                                    "was performed."
+                                ),
+                            },
+                            indent=2,
+                            ensure_ascii=False,
+                        )
+                    )
+                    return 0
+
+                from excel_assistant.schemas.dialogue import ClarificationAnswer
+
+                answer = ClarificationAnswer(
+                    session_id=descriptor.session_id,
+                    pending_id=descriptor.pending_id,
+                    token=descriptor.token,
+                    value=value,
+                    source="quick_reply",
+                    binding_id=descriptor.binding_id,
+                )
+                response = run_query(
+                    args.query,
+                    args.workbook,
+                    clarification_answer=answer,
+                    **kwargs,
+                )
+
+        _print_run_response(response)
         return 2 if response.status is ResponseStatus.ERROR else 0
 
     return 1  # pragma: no cover - argparse enforces known commands

@@ -35,7 +35,11 @@ from excel_assistant.planning.types import (
 )
 from excel_assistant.planning.validation import validate_plan
 from excel_assistant.planning.value_binding import bind_value_evidence
-from excel_assistant.schemas.confidence import ConfidenceDecision, ConfidenceSource
+from excel_assistant.schemas.confidence import (
+    ConfidenceDecision,
+    ConfidenceSource,
+    _waived_confirmation_warning,
+)
 from excel_assistant.schemas.nlu import (
     AggregateFunction,
     ChartKind,
@@ -269,6 +273,7 @@ class OperationPlanner:
 
         result = decision.result
         warnings = tuple(result.warnings)
+        waived_warning = _waived_confirmation_warning(decision)
         # Traces are request-local: never read from planner state or a previous
         # planning attempt.
         traces: tuple[ResolutionTrace, ...] = ()
@@ -316,7 +321,17 @@ class OperationPlanner:
             if deferred_prefixes
             else warnings
         )
-        blocker = _first_blocker(planning_warnings)
+        # A confirmed decision waives exactly one warning identity. The warning
+        # remains in outcome evidence; it is only removed from blocker
+        # consideration, so unrelated blockers stay fatal.
+        blocker_candidates = planning_warnings
+        if waived_warning is not None:
+            blocker_candidates = tuple(
+                warning
+                for warning in planning_warnings
+                if warning != waived_warning
+            )
+        blocker = _first_blocker(blocker_candidates)
         if blocker is not None or decision.conflicts:
             detail = blocker or "; ".join(decision.conflicts)
             return self._reject(

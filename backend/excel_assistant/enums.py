@@ -29,6 +29,13 @@ class WritePolicy(StrEnum):
     IN_PLACE = "in_place"
 
 
+class OutputCollisionPolicy(StrEnum):
+    """How a copy-only write treats an existing destination workbook."""
+
+    BACKUP = "backup"
+    REJECT = "reject"
+
+
 class FormulaCompatibility(StrEnum):
     """Target Excel function set for generated formulas."""
 

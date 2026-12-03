@@ -7,17 +7,17 @@ independently, and writes safely to an output workbook.
 
 > **Current status: Steps 0–6 locked; Steps 7–8 complete and approved;
 > Step 8.1 correctness and reliability hardening complete; Step 6.1
-> aggregate-plus-sort plan-shape hardening complete; Step 9 Streamlit
-> frontend complete.**
+> aggregate-plus-sort plan-shape hardening complete; Phases 1–4 implemented;
+> Step 9 Streamlit frontend complete.**
 > Contracts, configuration, workbook loading, merged/multi-row header
 > resolution, schema extraction, the negation-safe rules-first NLU layer,
 > offline semantic-model evaluation, calibrated rules-first confidence
 > orchestration, deterministic operation planning with a validated hand-off,
 > formula generation, independent evaluation, preflight reporting, safe
-> workbook writing, one end-to-end library facade and a thin Streamlit
-> frontend are implemented and tested
-> (**876 passing tests: the approved 755-test baseline plus 121 additive
-> regressions; 3 opt-in live-browser tests are skipped by default**).
+> workbook writing, static charts, static pivot summaries and a versioned
+> `PivotRecipe`, one end-to-end library facade and a thin Streamlit frontend
+> are implemented and tested
+> (**1378 passed; 3 opt-in live-browser tests are skipped by default**).
 > Step 7 admits only proven `ValidatedPlan` issued by `validate_plan()`; no raw
 > plan, unproven token or natural-language input reaches execution, and Step 8
 > adds no second interpretation path.
@@ -43,6 +43,8 @@ independently, and writes safely to an output workbook.
 > [`docs/STEP6_1_PLAN_SHAPE_HARDENING.md`](docs/STEP6_1_PLAN_SHAPE_HARDENING.md).
 > The Step 9 Streamlit consumer and its boundary guards are recorded in
 > [`docs/STEP9_STREAMLIT_FRONTEND.md`](docs/STEP9_STREAMLIT_FRONTEND.md).
+> The shipped Phase 4 static-pivot contract and verification record is in
+> [`docs/PHASE4_STATIC_PIVOTS.md`](docs/PHASE4_STATIC_PIVOTS.md).
 
 ## Layout
 
@@ -65,7 +67,7 @@ excell/
 │   │   ├── planning/          # deterministic AST planner, resolver, validator
 │   │   ├── execution/         # validated executor, evaluator, preflight, safe writer
 │   │   ├── pipeline.py        # end-to-end facade returning AssistantResponse
-│   │   └── dialogue/          # clarification state and resume flows
+│   │   └── dialogue/          # clarification contracts; resume flows deferred
 │   ├── data/                  # excel_functions.json, intent training + probe sets
 │   ├── models/                # joblib artefacts + calibration bundle (generated, git-ignored)
 │   ├── reports/               # evaluation reports (generated, git-ignored)
@@ -225,8 +227,10 @@ result.warnings     # ()
 * Lookup and join are Phase 2 intents. Lookups support exact scalar `VLOOKUP`,
   `XLOOKUP` and `INDEX-MATCH`, including cross-sheet lookup sources. Joins
   support exact `INNER` and `LEFT` cross-sheet tables with explicit projections.
-  Chart and pivot intents are recognised now and rejected later by
-  `UnsupportedOperationError`.
+  Chart and pivot intents are recognised by the rules layer and admitted only at
+  their configured phases (3 and 4 respectively); below those phases, or when
+  required evidence is missing, they return structured unsupported or
+  clarification responses instead of being silently substituted.
 
 `interpret_query` remains rules-only in every step. Step 5 wraps its output with
 a deterministic confidence decision; see below.
@@ -493,10 +497,10 @@ All values are configurable via environment variables:
 | **1** | SUM, AVERAGE, COUNT, MIN, MAX, `*IFS` formulas, conditional filtering, comparisons, sorting, safe formula writing, multi-step aggregations, validation |
 | **2** | VLOOKUP, XLOOKUP, INDEX-MATCH, cross-sheet lookups and joins |
 | **3** | Chart generation and formatting |
-| **4** | Pivot-style analysis as static summary tables plus a `PivotRecipe` (native PivotTables deferred to an optional Phase 4b) |
+| **4** | Static summary-table pivots with a versioned `PivotRecipe` (complete; native PivotTables remain out of scope) |
 | **9** | Streamlit frontend |
 
-Phase 2 is being delivered in checkpoints. Checkpoint A implements exact scalar
+Phase 2 was delivered in checkpoints. Checkpoint A implements exact scalar
 single-sheet and cross-sheet lookups. Checkpoint B adds exact cross-sheet joins:
 `INNER` and `LEFT` only, explicit projected aliases, unique right-side keys,
 preserved left-row order and evaluator-emitted tables. Joins remain phase-gated
@@ -510,8 +514,17 @@ to formulas, and expose matching placement metadata in `ExecutionResult.chart`.
 A generated helper is identified by its provenance property, in-sheet marker
 and header row; a user worksheet with the same name is never deleted. Scatter
 and bubble charts remain unsupported and are clarified without substitution.
-Combo charts, secondary axes, chart sheets and Phase 4 pivots remain out of
-scope.
+Combo charts, secondary axes and chart sheets remain out of scope.
+
+Phase 4 provides deterministic static pivot summaries from cached worksheet
+values. It supports `SUM`, `COUNT`, `AVERAGE`, `MIN` and `MAX`, row and column
+grouping, validated filters and configurable totals. A generated summary is
+written to a configurable helper sheet with provenance and paired with a
+versioned `PivotRecipe` sidecar recording source, plan and data hashes. Pivots
+require phase 4, never generate Excel formulas or request recalculation, and
+are capped by the configured `phase.pivot_cell_cap` (default 50,000 summary
+cells). Native PivotTables, slicers, timelines, refresh and `RECIPE_ONLY` output
+remain unsupported.
 
 ## Guarantees and limits
 
@@ -549,6 +562,12 @@ scope.
   independent pandas computation and are labelled as such.
 * Formatting fidelity is bounded by `openpyxl`; see
   [`docs/FIDELITY_LIMITATIONS.md`](docs/FIDELITY_LIMITATIONS.md).
+* Phase 4 summaries are independent cached-value computations, not native
+  PivotTables. Every accepted pivot plan passes a grand-total cross-check and
+  stays within the configured summary-cell cap; the writer pairs the helper
+  sheet with a versioned `PivotRecipe` under a cooperative advisory lock.
 
-See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) and
-[`docs/DECISIONS.md`](docs/DECISIONS.md) for the full design record.
+See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md),
+[`docs/DECISIONS.md`](docs/DECISIONS.md) and
+[`docs/PHASE4_STATIC_PIVOTS.md`](docs/PHASE4_STATIC_PIVOTS.md) for the full
+design record.

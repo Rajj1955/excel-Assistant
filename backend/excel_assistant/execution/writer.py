@@ -8,8 +8,11 @@ their helper worksheets and pivot recipe sidecars are materialised here and
 nowhere else.
 
 The default policy copies the source workbook to ``<name>_assistant.xlsx``.
-In-place policies require an explicit caller choice, create a timestamped
-backup when configured, and replace the target with an atomic ``os.replace``.
+An existing copy-only destination is backed up (or rejected when configured)
+instead of being silently destroyed. In-place policies require an explicit
+caller choice, create a timestamped backup when configured, and replace the
+target with an atomic ``os.replace``. Every replacement rechecks the
+destination hash immediately before committing.
 """
 
 from __future__ import annotations
@@ -24,7 +27,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator
+from threading import Lock
+from typing import Any, Iterator, Literal, cast
 from zipfile import BadZipFile
 from xml.etree.ElementTree import ParseError
 
@@ -47,11 +51,12 @@ from openpyxl.workbook.workbook import Workbook
 from openpyxl.worksheet.formula import ArrayFormula
 
 from excel_assistant.config import AppConfig, is_valid_pivot_recipe_suffix
-from excel_assistant.enums import OutputMode, WritePolicy
+from excel_assistant.enums import OutputCollisionPolicy, OutputMode, WritePolicy
 from excel_assistant.errors import (
     ConfigurationError,
     ExcelAssistantError,
     ExecutionError,
+    OutputCollisionError,
     PlanningError,
     StaleWorkbookError,
     WorkbookError,
@@ -74,6 +79,7 @@ from excel_assistant.schemas.execution import (
     TableResult,
 )
 from excel_assistant.schemas.plan import ChartType
+from excel_assistant.schemas.resume import CommitAuthorizer
 from excel_assistant.workbook.source import open_workbook_source
 
 _CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
@@ -92,6 +98,118 @@ _RESULTS_HEADERS = (
     "warnings",
     "workbook_hash",
 )
+_OUTPUT_COLLISION_BACKUP_WARNING = "destination-collision-backup"
+_OUTPUT_COLLISION_REPLACED_WARNING = "destination-replaced"
+
+# One process-local critical section serialises every workbook replacement.
+# Pivot writers additionally hold their per-output advisory file lock inside it.
+_WRITER_LOCK = Lock()
+
+
+@dataclass
+class _CommitProgress:
+    """Mutable, private write progress used only by the commit authorizer."""
+
+    outcome: Literal[
+        "committed",
+        "committed_unverified",
+        "rolled_back",
+        "failed",
+        "aborted",
+    ] = "aborted"
+    replacement_occurred: bool = False
+    rollback_confirmed: bool = False
+
+
+def _require_commit_authorizer(value: object) -> CommitAuthorizer | None:
+    """Accept only checkpoint callbacks that also prove private context binding."""
+
+    if value is None:
+        return None
+    if (
+        not callable(getattr(value, "validate", None))
+        or not callable(getattr(value, "release", None))
+        or not callable(getattr(value, "_matches_context", None))
+    ):
+        raise ExecutionError(
+            "commit authorizer does not implement the writer checkpoint protocol",
+            details={"commit_reason": "invalid_authorizer"},
+        )
+    return cast(CommitAuthorizer, value)
+
+
+def _check_commit_context(
+    authorizer: CommitAuthorizer,
+    *,
+    workbook_hash: str,
+    workbook_id: str,
+    plan_hash: str,
+    output_path: Path,
+) -> None:
+    """Require a private reservation context match before any write proceeds.
+
+    ``_matches_context`` is part of the writer's internal authorizer shape. The
+    CP4 authority always supplies it; a callback without it fails closed instead
+    of silently skipping workbook, plan and output-path binding checks.
+    """
+
+    matcher = getattr(authorizer, "_matches_context")
+    try:
+        matches = matcher(
+            workbook_hash=workbook_hash,
+            workbook_id=workbook_id,
+            plan_hash=plan_hash,
+            output_path=str(output_path),
+        )
+    except ExecutionError:
+        raise
+    if not matches:
+        raise ExecutionError(
+            "commit reservation does not match this workbook write",
+            details={"commit_reason": "context_mismatch"},
+        )
+
+
+def _mark_post_replacement_failure(
+    exc: BaseException,
+    progress: _CommitProgress,
+) -> BaseException:
+    """Report uncertain output state without claiming a rollback."""
+
+    if not progress.replacement_occurred:
+        return exc
+    existing_details = getattr(exc, "details", None)
+    existing_reason = (
+        existing_details.get("commit_reason")
+        if isinstance(existing_details, dict)
+        else None
+    )
+    reason = (
+        "replacement_outcome_indeterminate"
+        if existing_reason == "replacement_outcome_indeterminate"
+        else "post_replacement_failure"
+    )
+    detail_message = (
+        "output workbook replacement outcome is indeterminate; "
+        "the output workbook may already have changed; no rollback is claimed"
+        if reason == "replacement_outcome_indeterminate"
+        else "the output workbook may already have changed; no rollback is claimed"
+    )
+    details = {
+        "commit_reason": reason,
+        "commit_outcome": "committed_unverified",
+        "replacement_occurred": True,
+        "rollback_claimed": False,
+    }
+    if isinstance(exc, ExcelAssistantError):
+        exc.message = f"{exc.message}; {detail_message}"
+        exc.details.update(details)
+        return exc
+    return ExecutionError(
+        f"Commit failed after workbook replacement: {detail_message}",
+        details={**details, "original_error": type(exc).__name__},
+    )
+
 
 def _results_helper_provenance(sheet_name: str) -> str:
     """Stable workbook-property value identifying one generated audit sheet."""
@@ -407,6 +525,72 @@ def _path_matches_hash(path: Path, expected: str) -> bool:
     return path.exists() and _file_sha256(path) == expected
 
 
+def _snapshot_destination(destination: Path) -> str | None:
+    """Return the destination hash at admission time, or None when absent."""
+
+    if not destination.exists():
+        return None
+    return _file_sha256(destination)
+
+
+def _check_destination_unchanged(destination: Path, snapshot: str | None) -> None:
+    """Reject a destination that appeared, disappeared or changed during a write."""
+
+    current = _snapshot_destination(destination)
+    if current == snapshot:
+        return
+    raise OutputCollisionError(
+        "The output workbook changed while the write was in progress.",
+        details={
+            "output_path": str(destination),
+            "expected": snapshot,
+            "actual": current,
+        },
+    )
+
+
+def _reject_output_collision(
+    destination: Path,
+    snapshot: str | None,
+    policy: OutputCollisionPolicy,
+) -> None:
+    """Fail early when strict collision rejection is configured."""
+
+    if snapshot is None or policy is not OutputCollisionPolicy.REJECT:
+        return
+    raise OutputCollisionError(
+        "The output workbook already exists and output collisions are rejected.",
+        details={
+            "output_path": str(destination),
+            "policy": policy.value,
+            "sha256": snapshot,
+        },
+    )
+
+
+def _apply_output_collision_policy(
+    destination: Path,
+    config: AppConfig,
+    *,
+    snapshot: str | None,
+    warnings: set[str],
+) -> Path | None:
+    """Handle an existing copy-only destination under the configured policy."""
+
+    if snapshot is None:
+        return None
+    policy = config.write.output_collision_policy
+    _reject_output_collision(destination, snapshot, policy)
+    if policy is not OutputCollisionPolicy.BACKUP:  # pragma: no cover - enum guard
+        raise ConfigurationError(
+            "write.output_collision_policy has an unsupported value",
+            details={"policy": str(policy)},
+        )
+    backup_path = _create_backup(destination, label="existing output workbook")
+    warnings.add(_OUTPUT_COLLISION_BACKUP_WARNING)
+    return backup_path
+
+
 def _artifact_payload(path: Path | None, digest: str | None) -> dict[str, Any] | None:
     if path is None or digest is None:
         return None
@@ -668,6 +852,8 @@ def _write_execution_result_impl(
     output_path: str | Path | None = None,
     expected_workbook_hash: str | None = None,
     expected_workbook_id: str | None = None,
+    commit_authorizer: CommitAuthorizer | None = None,
+    progress: _CommitProgress | None = None,
 ) -> WriteOutcome:
     """Write a formula, optional result table and audit row under a write policy.
 
@@ -675,10 +861,16 @@ def _write_execution_result_impl(
     is used. ``COPY_ONLY`` never modifies the source file. Both in-place
     policies replace the source through a temporary file and ``os.replace``.
     When expected workbook identity is supplied, it is checked on open and again
-    immediately before replacement. That rejects stale writes and concurrent
-    changes made by cooperative writers, but it cannot prevent a non-cooperative
-    process from editing the file between the final check and replacement.
+    immediately before replacement. The destination hash is also rechecked at
+    that point, so a stale or concurrently changed destination is rejected
+    rather than silently replaced. A staged workbook is reopened through the
+    archive-safe source gate before the atomic replace. Reservation checkpoints
+    run before backup and immediately before replacement. Coordination is
+    process-local and cannot prevent non-cooperative external edits.
     """
+
+    if progress is None:
+        progress = _CommitProgress()
 
     if chart is not None:
         _check_writer_chart(chart)
@@ -690,7 +882,7 @@ def _write_execution_result_impl(
                 "pivot_artifact": pivot_artifact is not None,
             },
         )
-    with open_workbook_source(source_path) as source:
+    with open_workbook_source(source_path, config=config) as source:
         resolved_source = source.path
         is_macro_enabled = source.is_macro_enabled
         _check_expected_identity(
@@ -727,6 +919,24 @@ def _write_execution_result_impl(
             details={"output_path": str(destination), "suffix": destination.suffix},
         )
 
+    if commit_authorizer is not None:
+        commit_authorizer.validate("pre_backup")
+        context_hash = expected_workbook_hash or source.sha256
+        context_id = expected_workbook_id or source.workbook_id
+        _check_commit_context(
+            commit_authorizer,
+            workbook_hash=context_hash,
+            workbook_id=context_id,
+            plan_hash=audit.ast_hash,
+            output_path=destination,
+        )
+
+    destination_snapshot = _snapshot_destination(destination)
+    if chosen is WritePolicy.COPY_ONLY:
+        _reject_output_collision(
+            destination, destination_snapshot, config.write.output_collision_policy
+        )
+
     if chosen is WritePolicy.COPY_ONLY:
         _check_destination_helper_collisions(
             destination,
@@ -755,55 +965,73 @@ def _write_execution_result_impl(
         _probe_writable(resolved_source)
 
     workbook = _load_writable_workbook(resolved_source, is_macro_enabled)
-    _check_results_sheet_name(workbook, config)
-    _check_chart_sheet_name(workbook, chart, config)
-    _check_table_sheet_name(workbook, table, config)
-    if pivot_data is not None and pivot_artifact is not None:
-        _check_pivot_sheet_name(workbook, pivot_data, pivot_artifact, config)
-        if recipe_path is not None:
-            if destination == resolved_source:
-                _check_pivot_recipe_provenance(
-                    workbook, recipe_path, existing_recipe_bytes, config
-                )
-            elif existing_recipe_bytes is not None and not destination.exists():
-                _verify_orphan_pivot_recipe(
-                    Workbook(),
-                    recipe_path,
-                    existing_recipe_bytes,
-                    config,
-                    source.sha256,
-                )
-            elif existing_recipe_bytes is not None and destination.exists():
-                destination_workbook = _load_writable_workbook(
-                    destination, destination.suffix.lower() == ".xlsm"
-                )
-                try:
-                    if not _verify_orphan_pivot_recipe(
-                        destination_workbook,
+    warnings: set[str] = set()
+    collision_backup: Path | None = None
+    try:
+        _check_results_sheet_name(workbook, config)
+        _check_chart_sheet_name(workbook, chart, config)
+        _check_table_sheet_name(workbook, table, config)
+        if pivot_data is not None and pivot_artifact is not None:
+            _check_pivot_sheet_name(workbook, pivot_data, pivot_artifact, config)
+            if recipe_path is not None:
+                if destination == resolved_source:
+                    _check_pivot_recipe_provenance(
+                        workbook, recipe_path, existing_recipe_bytes, config
+                    )
+                elif existing_recipe_bytes is not None and not destination.exists():
+                    _verify_orphan_pivot_recipe(
+                        Workbook(),
                         recipe_path,
                         existing_recipe_bytes,
                         config,
                         source.sha256,
-                    ):
-                        _check_pivot_recipe_provenance(
+                    )
+                elif existing_recipe_bytes is not None and destination.exists():
+                    destination_workbook = _load_writable_workbook(
+                        destination, destination.suffix.lower() == ".xlsm"
+                    )
+                    try:
+                        if not _verify_orphan_pivot_recipe(
                             destination_workbook,
                             recipe_path,
                             existing_recipe_bytes,
                             config,
-                        )
-                finally:
-                    destination_workbook.close()
-    warnings: set[str] = set()
+                            source.sha256,
+                        ):
+                            _check_pivot_recipe_provenance(
+                                destination_workbook,
+                                recipe_path,
+                                existing_recipe_bytes,
+                                config,
+                            )
+                    finally:
+                        destination_workbook.close()
+        if chosen is WritePolicy.COPY_ONLY:
+            collision_backup = _apply_output_collision_policy(
+                destination,
+                config,
+                snapshot=destination_snapshot,
+                warnings=warnings,
+            )
+        if destination_snapshot is not None:
+            warnings.add(_OUTPUT_COLLISION_REPLACED_WARNING)
+    except BaseException:
+        try:
+            workbook.close()
+        except Exception:  # do not mask the original preflight failure
+            pass
+        raise
+
     temp_path: Path | None = None
     recipe_temp_path: Path | None = None
-    restore_path: Path | None = None
+    restore_path: Path | None = collision_backup
     transaction: _PivotTransaction | None = None
     transaction_paths: list[Path] = []
     journal_written = False
-    had_destination = destination.exists()
+    had_destination = destination_snapshot is not None
     workbook_replaced = False
     recipe_written = False
-    backup_path: Path | None = None
+    backup_path: Path | None = collision_backup
     committed = False
     try:
         # Static pivot summaries are written as values only; they never ask
@@ -838,10 +1066,17 @@ def _write_execution_result_impl(
         destination.parent.mkdir(parents=True, exist_ok=True)
         temp_path = _make_temp_path(destination)
         _save_workbook(workbook, temp_path)
+        _fsync_file(temp_path)
+        _verify_temp_workbook(
+            temp_path,
+            config,
+            expected_macro_enabled=destination.suffix.lower() == ".xlsm",
+        )
 
         if recipe_path is not None and pivot_artifact is not None:
             recipe_temp_path = _make_temp_path(recipe_path)
             _write_pivot_recipe_temp(recipe_temp_path, pivot_artifact)
+            _fsync_file(recipe_temp_path)
             _confirm_pivot_recipe_unchanged(recipe_path, existing_recipe_bytes)
 
         if expected_workbook_hash or expected_workbook_id:
@@ -853,6 +1088,7 @@ def _write_execution_result_impl(
                 expected_workbook_hash,
                 expected_workbook_id,
             )
+        _check_destination_unchanged(destination, destination_snapshot)
 
         if chosen is WritePolicy.IN_PLACE_WITH_BACKUP:
             if not config.write.create_backup_in_place:
@@ -860,6 +1096,7 @@ def _write_execution_result_impl(
                     "in-place writes require write.create_backup_in_place=true"
                 )
             backup_path = _create_backup(resolved_source)
+            restore_path = backup_path
 
         if (
             recipe_path is not None
@@ -900,9 +1137,14 @@ def _write_execution_result_impl(
             _write_pivot_transaction(transaction)
             journal_written = True
 
+        if commit_authorizer is not None:
+            commit_authorizer.validate("pre_replace")
+
         try:
+            _check_destination_unchanged(destination, destination_snapshot)
             _atomic_replace(temp_path, destination)
             workbook_replaced = True
+            progress.replacement_occurred = True
             committed = True
             temp_path = None
             if recipe_temp_path is not None and recipe_path is not None:
@@ -931,10 +1173,16 @@ def _write_execution_result_impl(
             if transaction is not None and recipe_path is not None:
                 _recover_pivot_transaction(recipe_path, destination, config)
                 transaction = None
+                progress.rollback_confirmed = (
+                    _snapshot_destination(destination) == destination_snapshot
+                )
                 workbook_replaced = False
             elif workbook_replaced:
                 _restore_destination(destination, restore_path, had_destination)
                 restore_path = None
+                progress.rollback_confirmed = (
+                    _snapshot_destination(destination) == destination_snapshot
+                )
                 workbook_replaced = False
             if backup_path is not None:
                 try:
@@ -964,7 +1212,7 @@ def _write_execution_result_impl(
         )
     finally:
         workbook.close()
-        pending_paths = [temp_path, recipe_temp_path, restore_path]
+        pending_paths = [temp_path, recipe_temp_path]
         if not journal_written:
             pending_paths.extend(transaction_paths)
         for pending in pending_paths:
@@ -996,15 +1244,40 @@ def write_execution_result(
     output_path: str | Path | None = None,
     expected_workbook_hash: str | None = None,
     expected_workbook_id: str | None = None,
+    commit_authorizer: object | None = None,
 ) -> WriteOutcome:
-    """Public writer entry point with pivot commit serialisation and recovery.
+    """Public writer entry point with process-local commit serialisation.
 
-    Pivot writes hold an advisory lock for the output recipe pair, recover any
-    interrupted transaction, and recheck source/sidecar identity before commit.
-    The lock protects cooperative writers; an unrelated process that ignores it
-    can still modify a file directly, so this is not a general file-system
-    transaction.
+    Every write holds one process-local critical section. Pivot writes nest an
+    advisory lock for the output recipe pair, recover any interrupted
+    transaction, and recheck source/sidecar identity before commit. The locks
+    protect cooperative in-process writers; an unrelated process that ignores
+    them can still modify a file directly, so this is not a general file-system
+    transaction. A supplied reservation is validated at backup, pre-replace and
+    post-replace checkpoints and is released exactly once.
     """
+
+    authorizer = _require_commit_authorizer(commit_authorizer)
+    progress = _CommitProgress()
+    released = False
+
+    def release(
+        outcome: Literal[
+            "committed",
+            "committed_unverified",
+            "rolled_back",
+            "failed",
+            "aborted",
+        ],
+    ) -> None:
+        nonlocal released
+        if authorizer is None or released:
+            return
+        released = True
+        try:
+            authorizer.release(outcome)
+        except ExecutionError:  # never mask the write result with cleanup noise
+            pass
 
     kwargs = {
         "config": config,
@@ -1018,19 +1291,37 @@ def write_execution_result(
         "output_path": output_path,
         "expected_workbook_hash": expected_workbook_hash,
         "expected_workbook_id": expected_workbook_id,
+        "commit_authorizer": authorizer,
+        "progress": progress,
     }
-    if pivot_data is None or pivot_artifact is None:
-        return _write_execution_result_impl(source_path, audit, **kwargs)
-
-    destination = (
-        Path(output_path).expanduser().resolve()
-        if output_path is not None
-        else resolve_output_path(source_path, config, policy=policy)
-    )
-    recipe_path = resolve_pivot_recipe_path(destination, config)
-    with _pivot_commit_lock(_pivot_lock_path(recipe_path)):
-        _recover_pivot_transaction(recipe_path, destination, config)
-        return _write_execution_result_impl(source_path, audit, **kwargs)
+    try:
+        with _WRITER_LOCK:
+            if pivot_data is None or pivot_artifact is None:
+                written = _write_execution_result_impl(source_path, audit, **kwargs)
+            else:
+                destination = (
+                    Path(output_path).expanduser().resolve()
+                    if output_path is not None
+                    else resolve_output_path(source_path, config, policy=policy)
+                )
+                recipe_path = resolve_pivot_recipe_path(destination, config)
+                with _pivot_commit_lock(_pivot_lock_path(recipe_path)):
+                    _recover_pivot_transaction(recipe_path, destination, config)
+                    written = _write_execution_result_impl(source_path, audit, **kwargs)
+            if authorizer is not None:
+                authorizer.validate("post_replace")
+    except BaseException as exc:
+        if progress.replacement_occurred:
+            exc = _mark_post_replacement_failure(exc, progress)
+        if progress.rollback_confirmed:
+            release("rolled_back")
+        elif progress.replacement_occurred:
+            release("committed_unverified")
+        else:
+            release("failed")
+        raise exc
+    release("committed")
+    return written
 
 
 def _check_expected_identity(
@@ -2281,6 +2572,35 @@ def _save_workbook(workbook: Workbook, destination: Path) -> None:
         ) from exc
 
 
+def _verify_temp_workbook(
+    path: Path,
+    config: AppConfig,
+    *,
+    expected_macro_enabled: bool,
+) -> None:
+    """Reopen a staged workbook through archive safety before replacing it."""
+
+    try:
+        with open_workbook_source(path, config=config) as staged:
+            if staged.is_macro_enabled is not expected_macro_enabled:
+                raise ExecutionError(
+                    "staged workbook changed format before replacement",
+                    details={"path": str(path)},
+                )
+            if not staged.workbook_formulas.sheetnames:
+                raise ExecutionError(
+                    "staged workbook has no worksheets",
+                    details={"path": str(path)},
+                )
+    except ExcelAssistantError:
+        raise
+    except (OSError, ValueError, UnicodeError) as exc:
+        raise ExecutionError(
+            "staged workbook could not be verified before replacement",
+            details={"path": str(path), "reason": type(exc).__name__},
+        ) from exc
+
+
 def _atomic_replace(source: Path, destination: Path) -> None:
     try:
         os.replace(source, destination)
@@ -2300,25 +2620,67 @@ def _atomic_replace(source: Path, destination: Path) -> None:
         ) from exc
 
 
-def _create_backup(source: Path) -> Path:
+def _discard_partial_backup(path: Path) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _create_backup(source: Path, *, label: str = "source workbook") -> Path:
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     candidate = source.with_name(f"{source.stem}{source.suffix}.{timestamp}.bak")
     counter = 1
-    while candidate.exists():
-        candidate = source.with_name(
-            f"{source.stem}{source.suffix}.{timestamp}-{counter}.bak"
-        )
-        counter += 1
+    while True:
+        try:
+            reserved = os.open(
+                candidate, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600
+            )
+        except FileExistsError:
+            candidate = source.with_name(
+                f"{source.stem}{source.suffix}.{timestamp}-{counter}.bak"
+            )
+            counter += 1
+            continue
+        except PermissionError as exc:
+            raise WorkbookLockedError(
+                f"Workbook is locked and cannot be backed up: {source}",
+                details={"path": str(source), "backup_path": str(candidate)},
+            ) from exc
+        except OSError as exc:
+            raise ExecutionError(
+                f"The {label} could not be backed up",
+                details={
+                    "source": str(source),
+                    "backup_path": str(candidate),
+                    "reason": str(exc),
+                },
+            ) from exc
+        try:
+            os.close(reserved)
+        except OSError as exc:
+            _discard_partial_backup(candidate)
+            raise ExecutionError(
+                f"The {label} could not be backed up",
+                details={
+                    "source": str(source),
+                    "backup_path": str(candidate),
+                    "reason": str(exc),
+                },
+            ) from exc
+        break
     try:
         shutil.copy2(source, candidate)
     except PermissionError as exc:
+        _discard_partial_backup(candidate)
         raise WorkbookLockedError(
             f"Workbook is locked and cannot be backed up: {source}",
             details={"path": str(source), "backup_path": str(candidate)},
         ) from exc
     except OSError as exc:
+        _discard_partial_backup(candidate)
         raise ExecutionError(
-            "The source workbook could not be backed up",
+            f"The {label} could not be backed up",
             details={
                 "source": str(source),
                 "backup_path": str(candidate),

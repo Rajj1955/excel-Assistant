@@ -31,6 +31,7 @@ from excel_assistant.errors import (
     QueryTooComplexError,
     UnsupportedOperationError,
 )
+from excel_assistant import pipeline_resume as resume_integration
 from excel_assistant.execution import ExecutionBundle, execute_validated_plan_detailed
 from excel_assistant.planning import plan_operation
 from excel_assistant.schemas.api import (
@@ -38,6 +39,7 @@ from excel_assistant.schemas.api import (
     ErrorPayload,
     ResponseStatus,
 )
+from excel_assistant.schemas.dialogue import ClarificationAnswer, ResumeDescriptor
 from excel_assistant.schemas.execution import ExecutionStatus
 from excel_assistant.schemas.nlu import Intent
 from excel_assistant.schemas.planning import (
@@ -46,7 +48,7 @@ from excel_assistant.schemas.planning import (
     PlanningOutcome,
     validated_plan_from_outcome,
 )
-from excel_assistant.schemas.workbook import HeaderConfig
+from excel_assistant.schemas.workbook import HeaderConfig, WorkbookSchema
 from excel_assistant.workbook import load_workbook_schema
 from excel_assistant.workbook.source import open_workbook_source
 
@@ -214,22 +216,36 @@ def run_query(
     query: str,
     workbook: str | Path,
     *,
-    session_id: str = "session",
+    session_id: str | None = None,
     config: AppConfig | None = None,
     write_policy: WritePolicy | str | None = None,
     header_config: HeaderConfig | None = None,
     sample_limit: int = 5,
     predictor: Predictor | None = None,
+    clarification_answer: ClarificationAnswer | None = None,
+    resume_store: Any | None = None,
+    binding_id: str | None = None,
 ) -> AssistantResponse:
     """Run one query from natural language to an API response envelope.
 
-    The user query is interpreted exactly once by the Step 5 orchestrator. If
-    that decision is not ``PROCEED``, no workbook schema is loaded and no plan
-    or execution is attempted. A ``PROCEED`` decision flows through the frozen
-    Step 6 planner and the Step 7 validated-plan executor.
+    The user query is interpreted exactly once by the Step 5 orchestrator. A
+    supplied ``clarification_answer`` is an opt-in resume path: it consumes one
+    CP2 pending clarification, promotes only exact CP3 P1/P2 evidence, and then
+    re-enters the same planner, validator and executor as a fresh query. Every
+    executable resume binds a CP4 reservation to the validated plan and workbook
+    before the writer runs. Only the client-visible resume descriptor is emitted
+    for an initial pending answer; no proof, grant, reservation or consumed
+    bearer token is serialized into a response.
     """
 
+    resolved_session_id = (
+        session_id if isinstance(session_id, str) and session_id else "session"
+    )
+    resume_context = None
     try:
+        resolved_session_id = resume_integration.resolve_session_id(
+            clarification_answer, session_id
+        )
         active_config = config or load_config()
         if sample_limit < 1:
             raise ConfigurationError(
@@ -244,15 +260,47 @@ def run_query(
         decision = orchestrate_query(
             query, config=active_config, predictor=advisor
         )
+        resume_context = None
+        pending_descriptor = None
+        if clarification_answer is not None:
+            resume_context = resume_integration.begin_resume(
+                query=query,
+                decision=decision,
+                config=active_config,
+                answer=clarification_answer,
+                store=resume_store,
+                session_id=resolved_session_id,
+                binding_id=binding_id,
+            )
+            decision = resume_context.confirmed
+        elif resume_store is not None:
+            pending_descriptor = resume_integration.prepare_clarification(
+                decision=decision,
+                session_id=resolved_session_id,
+                config=active_config,
+                store=resume_store,
+                binding_id=binding_id,
+            )
         response = to_assistant_response(
-            decision, session_id=session_id, config=active_config
+            decision, session_id=resolved_session_id, config=active_config
         )
+        if resume_context is not None:
+            response = resume_integration.attach_public_metadata(
+                response, resume_context, status="not_committed"
+            )
+        elif pending_descriptor is not None:
+            response = resume_integration.attach_pending_metadata(
+                response, pending_descriptor
+            )
         if decision.decision is not Decision.PROCEED:
             return response
 
         chosen_policy = _coerce_write_policy(write_policy)
         schema = load_workbook_schema(
-            str(workbook), header_config=header_config, sample_limit=sample_limit
+            str(workbook),
+            header_config=header_config,
+            sample_limit=sample_limit,
+            config=active_config,
         )
         if decision.result.intent is Intent.SCHEMA_QUERY:
             response = response.model_copy(
@@ -260,24 +308,81 @@ def run_query(
             )
         outcome = plan_operation(decision, schema, active_config)
         if outcome.status is not PlanStatus.PLANNED:
-            return _planning_response(response, outcome, session_id=session_id)
+            return _planning_response(response, outcome, session_id=resolved_session_id)
 
         validated = validated_plan_from_outcome(outcome)
-        with open_workbook_source(str(workbook)) as source:
-            bundle = execute_validated_plan_detailed(
-                validated,
-                source,
-                schema,
-                active_config,
-                policy=chosen_policy,
+        authorizer = None
+        bundle: ExecutionBundle | None = None
+        execution_error: ExcelAssistantError | None = None
+        try:
+            with open_workbook_source(str(workbook), config=active_config) as source:
+                if resume_context is not None:
+                    authorizer = resume_integration.reserve_commit(
+                        context=resume_context,
+                        validated=validated,
+                        source=source,
+                        config=active_config,
+                        policy=chosen_policy,
+                    )
+                    response = resume_integration.attach_public_metadata(
+                        response, resume_context, status="reserved"
+                    )
+                try:
+                    bundle = execute_validated_plan_detailed(
+                        validated,
+                        source,
+                        schema,
+                        active_config,
+                        policy=chosen_policy,
+                        commit_authorizer=authorizer,
+                    )
+                except ExcelAssistantError as exc:
+                    execution_error = exc
+        finally:
+            if authorizer is not None:
+                if bundle is not None:
+                    status = resume_integration.commit_status(bundle.result)
+                elif execution_error is not None:
+                    status = resume_integration.commit_status_from_error(
+                        execution_error
+                    )
+                else:
+                    status = "not_committed"
+                release_outcome = (
+                    "committed"
+                    if status == "committed"
+                    else "committed_unverified"
+                    if status == "committed_unverified"
+                    else "failed"
+                )
+                resume_integration.release_commit_if_pending(
+                    authorizer, release_outcome
+                )
+        if execution_error is not None:
+            raise execution_error
+        assert bundle is not None
+        status = resume_integration.commit_status(bundle.result)
+        response = _execution_response(
+            response, bundle, outcome, session_id=resolved_session_id
+        )
+        if resume_context is not None:
+            response = resume_integration.attach_public_metadata(
+                response, resume_context, status=status
             )
-        return _execution_response(response, bundle, outcome, session_id=session_id)
+        return response
     except ExcelAssistantError as exc:
-        return AssistantResponse.from_error(session_id, exc)
+        response = AssistantResponse.from_error(resolved_session_id, exc)
+        if resume_context is not None:
+            response = resume_integration.attach_public_metadata(
+                response,
+                resume_context,
+                status=resume_integration.commit_status_from_error(exc),
+            )
+        return response
     except RecursionError:
         # Defense in depth: pathological queries must never escape the facade.
         return AssistantResponse.from_error(
-            session_id,
+            resolved_session_id,
             QueryTooComplexError(
                 "query exceeded safe processing depth",
                 details={"kind": "recursion"},
@@ -285,11 +390,30 @@ def run_query(
         )
     except ValidationError as exc:
         return AssistantResponse(
-            session_id=session_id,
+            session_id=resolved_session_id,
             status=ResponseStatus.ERROR,
             message="request parameters were invalid",
             error=ErrorPayload.from_validation_error(exc),
         )
 
 
-__all__ = ["Predictor", "run_query"]
+def cancel_clarification(
+    *,
+    descriptor: ResumeDescriptor,
+    resume_store: object,
+    binding_id: str | None = None,
+) -> bool:
+    """Cancel one pending clarification through the private resume adapter.
+
+    This is a pure lifecycle operation. It does not interpret the query, load a
+    workbook, plan, validate, execute, write, or expose private authority.
+    """
+
+    return resume_integration.cancel_clarification(
+        descriptor=descriptor,
+        store=resume_store,
+        binding_id=binding_id,
+    )
+
+
+__all__ = ["Predictor", "cancel_clarification", "run_query"]

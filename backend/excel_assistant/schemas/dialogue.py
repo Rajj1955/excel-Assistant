@@ -15,6 +15,10 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 
+_SESSION_ID_PATTERN = r"^[A-Za-z0-9._:-]+$"
+_PENDING_ID_PATTERN = r"^[A-Za-z0-9_-]+$"
+
+
 class ClarificationKind(StrEnum):
     COLUMN_DISAMBIGUATION = "column_disambiguation"
     MISSING_PARAMETER = "missing_parameter"
@@ -56,7 +60,52 @@ class PendingClarification(BaseModel):
     original_query: str = Field(min_length=1)
     options: tuple[QuickReply, ...] = ()
     resume_state: dict[str, Any] = Field(default_factory=dict)
+    allow_free_text: bool = True
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+class ResumeDescriptor(BaseModel):
+    """Client-visible handle for one pending clarification.
+
+    The token is an opaque bearer handle. It is not plan authority and is never
+    accepted by the executor or writer as proof of execution.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    contract_version: Literal[1] = 1
+    session_id: str = Field(
+        min_length=1, max_length=128, pattern=_SESSION_ID_PATTERN
+    )
+    pending_id: str = Field(
+        min_length=1, max_length=64, pattern=_PENDING_ID_PATTERN
+    )
+    token: str = Field(min_length=1, max_length=256)
+    original_query: str = Field(min_length=1)
+    kind: ClarificationKind
+    allow_free_text: bool = True
+    binding_id: str | None = Field(
+        default=None, min_length=1, max_length=128, pattern=_SESSION_ID_PATTERN
+    )
+
+
+class ClarificationAnswer(BaseModel):
+    """One client answer to a pending clarification."""
+
+    model_config = ConfigDict(frozen=True)
+
+    session_id: str = Field(
+        min_length=1, max_length=128, pattern=_SESSION_ID_PATTERN
+    )
+    pending_id: str = Field(
+        min_length=1, max_length=64, pattern=_PENDING_ID_PATTERN
+    )
+    token: str = Field(min_length=1, max_length=256)
+    value: str = Field(min_length=1)
+    source: Literal["quick_reply", "free_text"]
+    binding_id: str | None = Field(
+        default=None, min_length=1, max_length=128, pattern=_SESSION_ID_PATTERN
+    )
 
 
 class Turn(BaseModel):

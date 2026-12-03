@@ -438,7 +438,7 @@ class ConfidenceOrchestrator:
                 options=_options(result.intent),
                 intent_score=rule_confidence,
                 gap=rule_gap,
-                unresolved=True,
+                unresolved=False,
                 ambiguities=ambiguities,
                 parameters_sufficient=True,
             )

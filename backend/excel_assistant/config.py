@@ -7,15 +7,20 @@ package, which keeps the values tunable against the training/validation sets.
 
 from __future__ import annotations
 
+import math
 import os
 import re
 from enum import StrEnum
 from pathlib import Path
 from typing import Literal, TypeVar
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from excel_assistant.enums import FormulaCompatibility, WritePolicy
+from excel_assistant.enums import (
+    FormulaCompatibility,
+    OutputCollisionPolicy,
+    WritePolicy,
+)
 from excel_assistant.errors import ConfigurationError
 
 
@@ -123,6 +128,27 @@ class PhaseConfig(BaseModel):
     pivot_cell_cap: int = Field(default=50_000, ge=1)
 
 
+class WorkbookArchiveConfig(BaseModel):
+    """Bounded ZIP inspection limits applied before workbook parsing."""
+
+    model_config = ConfigDict(frozen=True)
+
+    max_file_bytes: int = Field(
+        default=256 * 1024 * 1024, ge=1, le=2 * 1024 * 1024 * 1024
+    )
+    max_zip_entries: int = Field(default=5_000, ge=1, le=100_000)
+    max_uncompressed_bytes: int = Field(
+        default=100 * 1024 * 1024, ge=1, le=2 * 1024 * 1024 * 1024
+    )
+    max_zip_compression_ratio: float = Field(default=500.0, gt=0.0, le=10_000.0)
+
+    @model_validator(mode="after")
+    def _check_finite_ratio(self) -> "WorkbookArchiveConfig":
+        if not math.isfinite(self.max_zip_compression_ratio):
+            raise ValueError("max_zip_compression_ratio must be finite")
+        return self
+
+
 class PlanningConfig(BaseModel):
     """Deterministic workbook-aware planning and field resolution settings."""
 
@@ -147,6 +173,7 @@ class WriteConfig(BaseModel):
     pivot_anchor_cell: str = Field(default="A1", min_length=1)
     pivot_recipe_suffix: str = Field(default=".pivot.json", min_length=5)
     create_backup_in_place: bool = True
+    output_collision_policy: OutputCollisionPolicy = OutputCollisionPolicy.BACKUP
 
     @model_validator(mode="after")
     def _check_helper_settings(self) -> "WriteConfig":
@@ -283,6 +310,7 @@ class AppConfig(BaseModel):
     confidence: ConfidenceConfig = Field(default_factory=ConfidenceConfig)
     orchestration: OrchestrationConfig = Field(default_factory=OrchestrationConfig)
     phase: PhaseConfig = Field(default_factory=PhaseConfig)
+    workbook: WorkbookArchiveConfig = Field(default_factory=WorkbookArchiveConfig)
     planning: PlanningConfig = Field(default_factory=PlanningConfig)
     write: WriteConfig = Field(default_factory=WriteConfig)
     formula: FormulaConfig = Field(default_factory=FormulaConfig)
@@ -386,9 +414,15 @@ def load_config(*, backend_root: Path | None = None) -> AppConfig:
     ``EXCEL_ASSISTANT_BACKEND_ROOT``, ``EXCEL_ASSISTANT_PHASE``,
     ``EXCEL_ASSISTANT_QUERY_MAX_CHARS``,
     ``EXCEL_ASSISTANT_QUERY_MAX_PARSE_DEPTH``,
+    ``EXCEL_ASSISTANT_ZIP_MAX_FILE_BYTES``,
+    ``EXCEL_ASSISTANT_ZIP_MAX_ENTRIES``,
+    ``EXCEL_ASSISTANT_ZIP_MAX_UNCOMPRESSED_BYTES``,
+    ``EXCEL_ASSISTANT_ZIP_MAX_COMPRESSION_RATIO``,
     ``EXCEL_ASSISTANT_INTENT_THRESHOLD``, ``EXCEL_ASSISTANT_INTENT_GAP``,
     ``EXCEL_ASSISTANT_RULE_SHORTCIRCUIT``, ``EXCEL_ASSISTANT_ENTITY_THRESHOLD``,
-    ``EXCEL_ASSISTANT_WRITE_POLICY``, ``EXCEL_ASSISTANT_FORMULA_COMPAT``,
+    ``EXCEL_ASSISTANT_WRITE_POLICY``,
+    ``EXCEL_ASSISTANT_OUTPUT_COLLISION_POLICY``,
+    ``EXCEL_ASSISTANT_FORMULA_COMPAT``,
     ``EXCEL_ASSISTANT_PLANNING_FUZZY_THRESHOLD``,
     ``EXCEL_ASSISTANT_PLANNING_MAX_CANDIDATES``,
     ``EXCEL_ASSISTANT_SPACY_MODEL``, ``EXCEL_ASSISTANT_ST_MODEL``,
@@ -428,6 +462,24 @@ def load_config(*, backend_root: Path | None = None) -> AppConfig:
         min_top_two_gap=_float_env("EXCEL_ASSISTANT_CONFIDENCE_GAP", 0.30),
     )
     phase = PhaseConfig(current_phase=_int_env("EXCEL_ASSISTANT_PHASE", 1))
+    try:
+        workbook = WorkbookArchiveConfig(
+            max_file_bytes=_int_env(
+                "EXCEL_ASSISTANT_ZIP_MAX_FILE_BYTES", 256 * 1024 * 1024
+            ),
+            max_zip_entries=_int_env("EXCEL_ASSISTANT_ZIP_MAX_ENTRIES", 5_000),
+            max_uncompressed_bytes=_int_env(
+                "EXCEL_ASSISTANT_ZIP_MAX_UNCOMPRESSED_BYTES", 100 * 1024 * 1024
+            ),
+            max_zip_compression_ratio=_float_env(
+                "EXCEL_ASSISTANT_ZIP_MAX_COMPRESSION_RATIO", 500.0
+            ),
+        )
+    except ValidationError as exc:
+        raise ConfigurationError(
+            "Workbook archive limits are invalid",
+            details={"reason": str(exc)},
+        ) from exc
     planning = PlanningConfig(
         fuzzy_threshold=_float_env(
             "EXCEL_ASSISTANT_PLANNING_FUZZY_THRESHOLD", 0.86
@@ -437,6 +489,11 @@ def load_config(*, backend_root: Path | None = None) -> AppConfig:
     write = WriteConfig(
         default_policy=_enum_env(
             "EXCEL_ASSISTANT_WRITE_POLICY", WritePolicy, WritePolicy.COPY_ONLY
+        ),
+        output_collision_policy=_enum_env(
+            "EXCEL_ASSISTANT_OUTPUT_COLLISION_POLICY",
+            OutputCollisionPolicy,
+            OutputCollisionPolicy.BACKUP,
         ),
         chart_sheet_name=(
             _env("EXCEL_ASSISTANT_CHART_SHEET") or "Assistant Charts"
@@ -480,6 +537,7 @@ def load_config(*, backend_root: Path | None = None) -> AppConfig:
         confidence=confidence,
         orchestration=orchestration,
         phase=phase,
+        workbook=workbook,
         planning=planning,
         write=write,
         formula=formula,

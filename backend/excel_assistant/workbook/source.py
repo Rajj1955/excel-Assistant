@@ -10,7 +10,9 @@ formula detection; the values workbook provides the cached results that
 from __future__ import annotations
 
 import hashlib
+import posixpath
 import zipfile
+import zlib
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -21,11 +23,13 @@ from openpyxl import load_workbook
 from openpyxl.utils.exceptions import InvalidFileException
 from openpyxl.workbook.workbook import Workbook
 
+from excel_assistant.config import AppConfig, load_config
 from excel_assistant.errors import (
     CorruptWorkbookError,
     PasswordProtectedWorkbookError,
     UnsupportedWorkbookFormatError,
     WorkbookError,
+    WorkbookLimitExceededError,
     WorkbookLockedError,
     WorkbookNotFoundError,
     WorkbookStructureError,
@@ -35,6 +39,8 @@ SUPPORTED_EXTENSIONS = frozenset({".xlsx", ".xlsm"})
 _OLE2_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 _REQUIRED_ZIP_PARTS = frozenset({"[Content_Types].xml", "xl/workbook.xml"})
 _HASH_CHUNK_SIZE = 1024 * 1024
+_ARCHIVE_SCAN_CHUNK = 64 * 1024
+_ARCHIVE_RATIO_MIN_BYTES = 1024
 
 
 @dataclass(frozen=True)
@@ -118,7 +124,147 @@ def _hash_file(path: Path) -> tuple[str, int]:
     return digest.hexdigest(), size
 
 
-def _validate_container(path: Path) -> None:
+def _check_file_size(path: Path, config: AppConfig) -> None:
+    """Reject oversized files before hashing or decompressing their contents."""
+
+    try:
+        size = path.stat().st_size
+    except PermissionError as exc:
+        raise WorkbookLockedError(
+            f"Workbook cannot be read because access was denied: {path}",
+            details={"path": str(path)},
+        ) from exc
+    except OSError as exc:
+        raise WorkbookError(
+            f"Workbook could not be read: {path}",
+            details={"path": str(path), "reason": str(exc)},
+        ) from exc
+    if size > config.workbook.max_file_bytes:
+        raise WorkbookLimitExceededError(
+            "The workbook file exceeds the configured on-disk size limit.",
+            details={
+                "path": str(path),
+                "size_bytes": size,
+                "limit": config.workbook.max_file_bytes,
+            },
+        )
+
+
+def _archive_name_key(name: str) -> str:
+    """Normalise a ZIP member name for duplicate/alias detection."""
+
+    normalised = name.replace("\\", "/")
+    while normalised.startswith("./"):
+        normalised = normalised[2:]
+    return posixpath.normpath(normalised)
+
+
+def _check_archive_entry(info: zipfile.ZipInfo, limits: AppConfig) -> None:
+    """Check one ZIP member's metadata before any workbook parsing."""
+
+    if info.flag_bits & 0x1:
+        raise CorruptWorkbookError(
+            "The workbook archive contains an encrypted ZIP member.",
+            details={"path": info.filename, "reason": "encrypted entry"},
+        )
+    if info.file_size < 0 or info.compress_size < 0:
+        raise CorruptWorkbookError(
+            "The workbook archive has invalid ZIP size metadata.",
+            details={
+                "path": info.filename,
+                "file_size": info.file_size,
+                "compress_size": info.compress_size,
+            },
+        )
+    if info.file_size > limits.workbook.max_uncompressed_bytes:
+        raise WorkbookLimitExceededError(
+            "A workbook archive member exceeds the uncompressed-size limit.",
+            details={
+                "path": info.filename,
+                "file_size": info.file_size,
+                "limit": limits.workbook.max_uncompressed_bytes,
+            },
+        )
+    if info.file_size >= _ARCHIVE_RATIO_MIN_BYTES:
+        ratio = info.file_size / max(info.compress_size, 1)
+        if ratio > limits.workbook.max_zip_compression_ratio:
+            raise WorkbookLimitExceededError(
+                "A workbook archive member has a suspicious compression ratio.",
+                details={
+                    "path": info.filename,
+                    "compression_ratio": ratio,
+                    "limit": limits.workbook.max_zip_compression_ratio,
+                },
+            )
+
+
+def _scan_archive_entry(
+    archive: zipfile.ZipFile,
+    info: zipfile.ZipInfo,
+    path: Path,
+    limits: AppConfig,
+    *,
+    total_uncompressed: int,
+) -> int:
+    """Stream one member with a hard allocation bound and verify its size."""
+
+    allowance = info.file_size + 1
+    read_bytes = 0
+    next_total = total_uncompressed
+    try:
+        with archive.open(info) as member:
+            while allowance > 0:
+                chunk = member.read(min(_ARCHIVE_SCAN_CHUNK, allowance))
+                if not chunk:
+                    break
+                read_bytes += len(chunk)
+                allowance -= len(chunk)
+                next_total += len(chunk)
+                if read_bytes > info.file_size:
+                    raise CorruptWorkbookError(
+                        "A workbook archive member is larger than its metadata declares.",
+                        details={"path": info.filename, "declared": info.file_size},
+                    )
+                if next_total > limits.workbook.max_uncompressed_bytes:
+                    raise WorkbookLimitExceededError(
+                        "The workbook archive exceeds the total uncompressed-size limit.",
+                        details={
+                            "path": info.filename,
+                            "limit": limits.workbook.max_uncompressed_bytes,
+                        },
+                    )
+    except PermissionError as exc:
+        raise WorkbookLockedError(
+            f"Workbook cannot be read because access was denied: {path}",
+            details={"path": str(path), "entry": info.filename},
+        ) from exc
+    except (
+        zipfile.BadZipFile,
+        NotImplementedError,
+        OSError,
+        EOFError,
+        RuntimeError,
+        zlib.error,
+    ) as exc:
+        raise CorruptWorkbookError(
+            "A workbook archive member could not be read safely.",
+            details={"path": info.filename, "reason": type(exc).__name__},
+        ) from exc
+    if read_bytes != info.file_size:
+        raise CorruptWorkbookError(
+            "A workbook archive member's size metadata does not match its data.",
+            details={
+                "path": info.filename,
+                "declared": info.file_size,
+                "actual": read_bytes,
+            },
+        )
+    return next_total
+
+
+def _validate_container(path: Path, config: AppConfig) -> None:
+    """Validate ZIP structure and decompression bounds before openpyxl parsing."""
+
     try:
         with path.open("rb") as handle:
             header = handle.read(8)
@@ -142,29 +288,92 @@ def _validate_container(path: Path) -> None:
 
     try:
         with zipfile.ZipFile(path) as archive:
-            names = set(archive.namelist())
-    except zipfile.BadZipFile as exc:
-        raise CorruptWorkbookError(
-            "The workbook is not a valid XLSX/XLSM package.",
-            details={"path": str(path), "reason": "bad zip container"},
-        ) from exc
+            infos = archive.infolist()
+            if len(infos) > config.workbook.max_zip_entries:
+                raise WorkbookLimitExceededError(
+                    "The workbook archive has too many entries.",
+                    details={
+                        "path": str(path),
+                        "entries": len(infos),
+                        "limit": config.workbook.max_zip_entries,
+                    },
+                )
+
+            raw_names: set[str] = set()
+            normalised_names: set[str] = set()
+            names: set[str] = set()
+            declared_total = 0
+            compressed_total = 0
+            for info in infos:
+                name = info.filename
+                normalised = _archive_name_key(name)
+                if name in raw_names or normalised in normalised_names:
+                    raise CorruptWorkbookError(
+                        "The workbook archive contains duplicate or aliased entries.",
+                        details={"path": str(path), "entry": name},
+                    )
+                raw_names.add(name)
+                normalised_names.add(normalised)
+                names.add(name)
+                _check_archive_entry(info, config)
+                declared_total += info.file_size
+                compressed_total += info.compress_size
+                if declared_total > config.workbook.max_uncompressed_bytes:
+                    raise WorkbookLimitExceededError(
+                        "The workbook archive exceeds the total uncompressed-size limit.",
+                        details={
+                            "path": str(path),
+                            "limit": config.workbook.max_uncompressed_bytes,
+                        },
+                    )
+
+            missing = sorted(_REQUIRED_ZIP_PARTS - names)
+            if missing:
+                raise CorruptWorkbookError(
+                    "The workbook package is missing required Excel parts.",
+                    details={"path": str(path), "missing_parts": missing},
+                )
+
+            if (
+                declared_total >= _ARCHIVE_RATIO_MIN_BYTES
+                and declared_total / max(compressed_total, 1)
+                > config.workbook.max_zip_compression_ratio
+            ):
+                raise WorkbookLimitExceededError(
+                    "The workbook archive has a suspicious overall compression ratio.",
+                    details={
+                        "path": str(path),
+                        "compression_ratio": declared_total / max(compressed_total, 1),
+                        "limit": config.workbook.max_zip_compression_ratio,
+                    },
+                )
+
+            total_uncompressed = 0
+            for info in infos:
+                total_uncompressed = _scan_archive_entry(
+                    archive,
+                    info,
+                    path,
+                    config,
+                    total_uncompressed=total_uncompressed,
+                )
     except PermissionError as exc:
         raise WorkbookLockedError(
             f"Workbook cannot be read because access was denied: {path}",
             details={"path": str(path)},
         ) from exc
-    except OSError as exc:
+    except (
+        zipfile.BadZipFile,
+        NotImplementedError,
+        OSError,
+        EOFError,
+        RuntimeError,
+        zlib.error,
+    ) as exc:
         raise CorruptWorkbookError(
-            "The workbook package could not be read.",
-            details={"path": str(path), "reason": str(exc)},
+            "The workbook is not a valid XLSX/XLSM package.",
+            details={"path": str(path), "reason": type(exc).__name__},
         ) from exc
-
-    missing = sorted(_REQUIRED_ZIP_PARTS - names)
-    if missing:
-        raise CorruptWorkbookError(
-            "The workbook package is missing required Excel parts.",
-            details={"path": str(path), "missing_parts": missing},
-        )
 
 
 def _load(
@@ -210,18 +419,33 @@ def _load(
 
 
 @contextmanager
-def open_workbook_source(path: str | Path) -> Iterator[WorkbookSource]:
-    """Open a supported workbook and guarantee both handles are closed."""
+def open_workbook_source(
+    path: str | Path,
+    *,
+    config: AppConfig | None = None,
+) -> Iterator[WorkbookSource]:
+    """Open a supported workbook with bounded archive inspection."""
 
     resolved = _resolve_path(path)
     extension = _validate_extension(resolved)
+    active_config = config or load_config()
+    _check_file_size(resolved, active_config)
     digest, size = _hash_file(resolved)
+    if size > active_config.workbook.max_file_bytes:
+        raise WorkbookLimitExceededError(
+            "The workbook file exceeds the configured on-disk size limit.",
+            details={
+                "path": str(resolved),
+                "size_bytes": size,
+                "limit": active_config.workbook.max_file_bytes,
+            },
+        )
     if size == 0:
         raise CorruptWorkbookError(
             "The workbook file is empty.",
             details={"path": str(resolved), "size_bytes": 0},
         )
-    _validate_container(resolved)
+    _validate_container(resolved, active_config)
 
     is_macro_enabled = extension == ".xlsm"
     formulas = _load(

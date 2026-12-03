@@ -469,6 +469,9 @@ class PivotArtifact(BaseModel):
         )
 
 
+CommitOutcome = Literal["committed", "committed_unverified", "not_committed"]
+
+
 class ExecutionResult(BaseModel):
     """What the executor returns to the pipeline / UI layer."""
 
@@ -487,6 +490,7 @@ class ExecutionResult(BaseModel):
     audit: AuditEntry | None = None
     warnings: tuple[str, ...] = ()
     errors: tuple[str, ...] = ()
+    commit_outcome: CommitOutcome | None = None
 
     @computed_field  # type: ignore[prop-decorator]
     @property
@@ -506,4 +510,6 @@ class ExecutionResult(BaseModel):
     def _check_status(self) -> "ExecutionResult":
         if self.status is ExecutionStatus.FAILED and not self.errors:
             raise ValueError("failed executions must carry at least one error")
+        if self.commit_outcome == "committed" and self.status is not ExecutionStatus.OK:
+            raise ValueError("committed outcome requires an OK execution status")
         return self

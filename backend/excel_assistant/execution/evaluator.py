@@ -348,7 +348,7 @@ def evaluate_plan_from_path(
 
     require_validated_plan(plan)
     require_validation_issued_plan(plan)
-    with open_workbook_source(path) as source:
+    with open_workbook_source(path, config=config) as source:
         return evaluate_plan(plan, source, schema, config)
 
 

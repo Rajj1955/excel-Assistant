@@ -18,6 +18,7 @@ from typing import Final
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.worksheet import Worksheet
 
+from excel_assistant.config import AppConfig
 from excel_assistant.enums import Severity
 from excel_assistant.errors import WorkbookStructureError
 from excel_assistant.schemas.workbook import (
@@ -766,10 +767,11 @@ def load_workbook_schema(
     header_config: HeaderConfig | None = None,
     sheet_header_configs: Mapping[str, HeaderConfig] | None = None,
     sample_limit: int = DEFAULT_SAMPLE_LIMIT,
+    config: AppConfig | None = None,
 ) -> WorkbookSchema:
-    """Open a workbook, extract its schema and close it again."""
+    """Open a bounded workbook, extract its schema and close it again."""
 
-    with open_workbook_source(path) as source:
+    with open_workbook_source(path, config=config) as source:
         return extract_workbook_schema(
             source,
             header_config=header_config,

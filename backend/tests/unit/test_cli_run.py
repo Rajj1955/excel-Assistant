@@ -100,3 +100,21 @@ def test_run_parser_registers_header_and_policy_overrides() -> None:
     assert parsed.header_rows == 2
     assert parsed.header_mode == "multi_row_flat"
     assert parsed.no_fill_forward is True
+    assert parsed.interactive_clarify is False
+    assert parsed.answer is None
+
+
+def test_run_parser_registers_interactive_clarify_arguments() -> None:
+    parsed = _build_parser().parse_args(
+        [
+            "run",
+            "book.xlsx",
+            "do not sum salary",
+            "--interactive-clarify",
+            "--answer",
+            "confirm",
+        ]
+    )
+
+    assert parsed.interactive_clarify is True
+    assert parsed.answer == "confirm"

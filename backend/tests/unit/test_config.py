@@ -5,8 +5,14 @@ from __future__ import annotations
 import pytest
 from pydantic import ValidationError
 
-from excel_assistant.config import ConfidenceConfig, PhaseConfig, WriteConfig, load_config
-from excel_assistant.enums import WritePolicy
+from excel_assistant.config import (
+    ConfidenceConfig,
+    PhaseConfig,
+    WorkbookArchiveConfig,
+    WriteConfig,
+    load_config,
+)
+from excel_assistant.enums import OutputCollisionPolicy, WritePolicy
 from excel_assistant.errors import ConfigurationError
 
 pytestmark = pytest.mark.unit
@@ -67,6 +73,53 @@ def test_phase_bounds() -> None:
         PhaseConfig(current_phase=0)
     with pytest.raises(ValidationError):
         PhaseConfig(current_phase=5)
+
+
+def test_default_archive_and_collision_bounds() -> None:
+    config = load_config()
+    assert config.workbook.max_file_bytes == 256 * 1024 * 1024
+    assert config.workbook.max_zip_entries == 5_000
+    assert config.workbook.max_uncompressed_bytes == 100 * 1024 * 1024
+    assert config.workbook.max_zip_compression_ratio == 500.0
+    assert config.write.output_collision_policy is OutputCollisionPolicy.BACKUP
+
+
+def test_archive_and_collision_env_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("EXCEL_ASSISTANT_ZIP_MAX_FILE_BYTES", "8192")
+    monkeypatch.setenv("EXCEL_ASSISTANT_ZIP_MAX_ENTRIES", "25")
+    monkeypatch.setenv("EXCEL_ASSISTANT_ZIP_MAX_UNCOMPRESSED_BYTES", "4096")
+    monkeypatch.setenv("EXCEL_ASSISTANT_ZIP_MAX_COMPRESSION_RATIO", "12.5")
+    monkeypatch.setenv("EXCEL_ASSISTANT_OUTPUT_COLLISION_POLICY", "reject")
+
+    config = load_config()
+    assert config.workbook.max_file_bytes == 8192
+    assert config.workbook.max_zip_entries == 25
+    assert config.workbook.max_uncompressed_bytes == 4096
+    assert config.workbook.max_zip_compression_ratio == 12.5
+    assert config.write.output_collision_policy is OutputCollisionPolicy.REJECT
+
+
+def test_non_finite_compression_ratio_is_rejected() -> None:
+    with pytest.raises(ValidationError):
+        WorkbookArchiveConfig(max_zip_compression_ratio=float("nan"))
+    with pytest.raises(ValidationError):
+        WorkbookArchiveConfig(max_zip_compression_ratio=float("inf"))
+
+
+@pytest.mark.parametrize(
+    ("variable", "value"),
+    [
+        ("EXCEL_ASSISTANT_ZIP_MAX_FILE_BYTES", "0"),
+        ("EXCEL_ASSISTANT_ZIP_MAX_ENTRIES", "0"),
+        ("EXCEL_ASSISTANT_ZIP_MAX_COMPRESSION_RATIO", "nan"),
+    ],
+)
+def test_invalid_archive_env_limits_raise_configuration_error(
+    monkeypatch: pytest.MonkeyPatch, variable: str, value: str
+) -> None:
+    monkeypatch.setenv(variable, value)
+    with pytest.raises(ConfigurationError, match="Workbook archive limits"):
+        load_config()
 
 
 @pytest.mark.parametrize(

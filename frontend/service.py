@@ -18,9 +18,21 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+from pydantic import ValidationError
+
 from excel_assistant.enums import WritePolicy
-from excel_assistant.pipeline import run_query
-from excel_assistant.schemas.api import AssistantResponse, ResponseStatus
+from excel_assistant.pipeline import (
+    cancel_clarification as backend_cancel_clarification,
+    run_query,
+)
+from excel_assistant.resume_store import ResumeStore
+from excel_assistant.schemas.api import (
+    AssistantResponse,
+    ResponseStatus,
+    redacted_payload,
+    redacted_response_payload,
+)
+from excel_assistant.schemas.dialogue import ClarificationAnswer, ResumeDescriptor
 from excel_assistant.schemas.workbook import HeaderConfig, HeaderMode
 
 Runner = Callable[..., AssistantResponse]
@@ -37,6 +49,15 @@ _STATUS_LABELS = {
     ResponseStatus.CLARIFICATION_REQUIRED: "Clarification required",
     ResponseStatus.UNSUPPORTED: "Unsupported",
     ResponseStatus.ERROR: "Error",
+}
+_COMMIT_STATUS_LABELS = {
+    "reserved": "Commit reserved; publication is still pending (reserved)",
+    "not_committed": "No workbook was committed (not_committed)",
+    "committed": "Workbook committed (committed)",
+    "committed_unverified": (
+        "Workbook may have changed; completion could not be verified "
+        "(committed_unverified)"
+    ),
 }
 
 
@@ -65,6 +86,125 @@ def new_workspace() -> Path:
     """Create an isolated temporary directory for uploaded workbooks."""
 
     return Path(tempfile.mkdtemp(prefix="excel_assistant_ui_"))
+
+
+def new_resume_store() -> ResumeStore:
+    """Create a process-local store for one UI session's pending answers.
+
+    The frontend only passes this backend object to ``run_query``. It never
+    calls ``create``, ``consume`` or any validation method on the store itself.
+    """
+
+    return ResumeStore()
+
+
+def resume_descriptor(
+    response: AssistantResponse,
+) -> ResumeDescriptor | None:
+    """Read the CP5 descriptor from a response without trusting extra fields."""
+
+    context = response.data.get("context")
+    if not isinstance(context, Mapping):
+        return None
+    descriptor = context.get("resume")
+    if not isinstance(descriptor, Mapping):
+        return None
+    try:
+        return ResumeDescriptor.model_validate(dict(descriptor))
+    except (TypeError, ValueError, ValidationError):
+        return None
+
+
+def build_clarification_answer(
+    descriptor: ResumeDescriptor,
+    value: str,
+) -> ClarificationAnswer:
+    """Build the only answer shape the frontend is allowed to submit."""
+
+    if not isinstance(value, str) or not value:
+        raise FrontendError("a quick-reply value is required")
+    return ClarificationAnswer(
+        session_id=descriptor.session_id,
+        pending_id=descriptor.pending_id,
+        token=descriptor.token,
+        value=value,
+        source="quick_reply",
+        binding_id=descriptor.binding_id,
+    )
+
+
+def cancel_clarification(
+    descriptor: ResumeDescriptor,
+    resume_store: ResumeStore,
+    binding_id: str | None = None,
+) -> bool:
+    """Cancel one pending clarification through the public backend facade.
+
+    The frontend passes the backend store object through unchanged and never
+    calls a store method itself.
+    """
+
+    if type(descriptor) is not ResumeDescriptor:
+        raise FrontendError("a validated clarification descriptor is required")
+    return backend_cancel_clarification(
+        descriptor=descriptor,
+        resume_store=resume_store,
+        binding_id=binding_id,
+    )
+
+
+def commit_status(response: AssistantResponse) -> str | None:
+    """Return the exact backend commit status, when one was emitted."""
+
+    raw = response.data.get("commit")
+    if not isinstance(raw, Mapping):
+        return None
+    status = raw.get("status")
+    return str(status) if isinstance(status, str) and status else None
+
+
+def commit_status_label(status: str) -> str:
+    """Render a backend commit status without claiming unverified success."""
+
+    if status in _COMMIT_STATUS_LABELS:
+        return _COMMIT_STATUS_LABELS[status]
+    return f"Backend commit status: {status}"
+
+
+def safe_response_json(response: AssistantResponse) -> str:
+    """Serialize an envelope for UI diagnostics with authority material redacted."""
+
+    return json.dumps(
+        redacted_response_payload(response),
+        ensure_ascii=False,
+        indent=2,
+        allow_nan=False,
+    )
+
+
+def safe_json(payload: Any) -> str:
+    """Serialize arbitrary error details after recursive authority redaction."""
+
+    return json.dumps(
+        redacted_payload(payload),
+        ensure_ascii=False,
+        indent=2,
+        allow_nan=False,
+    )
+
+
+def safe_details(payload: Any) -> dict[str, Any]:
+    """Return a redacted mapping suitable for ``st.json`` diagnostics."""
+
+    redacted = redacted_payload(payload)
+    return redacted if isinstance(redacted, dict) else {"value": redacted}
+
+
+def safe_error_details(error: Any) -> dict[str, Any]:
+    """Return an error payload's details with authority material redacted."""
+
+    details = getattr(error, "details", None)
+    return safe_details(details if isinstance(details, dict) else {})
 
 
 def safe_filename(name: str) -> str:
@@ -144,11 +284,17 @@ def run_assistant(
     header_config: HeaderConfig | None = None,
     session_id: str = "streamlit",
     config: Any = None,
+    clarification_answer: ClarificationAnswer | None = None,
+    resume_store: ResumeStore | None = None,
+    binding_id: str | None = None,
     runner: Runner | None = None,
 ) -> AssistantResponse:
     """Invoke the public pipeline once for one UI submission.
 
-    ``runner`` exists only for tests; production calls use the real
+    Resume arguments are opt-in and are never authority material: the store is
+    a backend object, the binding is an opaque upload id, and the answer is
+    built only from server-provided descriptor fields. ``runner`` exists only
+    for tests; production calls use the real
     :func:`excel_assistant.pipeline.run_query`.
     """
 
@@ -160,15 +306,21 @@ def run_assistant(
     if not path.is_file():
         raise FrontendError("upload a workbook before running")
 
+    kwargs: dict[str, Any] = {
+        "write_policy": write_policy,
+        "header_config": header_config,
+        "session_id": session_id,
+        "config": config,
+    }
+    if resume_store is not None:
+        kwargs["resume_store"] = resume_store
+    if clarification_answer is not None:
+        kwargs["clarification_answer"] = clarification_answer
+    if binding_id is not None:
+        kwargs["binding_id"] = binding_id
+
     active_runner = runner or run_query
-    return active_runner(
-        text,
-        path,
-        write_policy=write_policy,
-        header_config=header_config,
-        session_id=session_id,
-        config=config,
-    )
+    return active_runner(text, path, **kwargs)
 
 
 def write_policy_options() -> tuple[WritePolicyOption, ...]:
@@ -321,14 +473,24 @@ __all__ = [
     "MAX_UPLOAD_BYTES",
     "WritePolicyOption",
     "build_header_config",
+    "build_clarification_answer",
+    "cancel_clarification",
+    "commit_status",
+    "commit_status_label",
     "execution_data",
     "formula_display",
+    "new_resume_store",
     "new_workspace",
     "output_attachment",
     "prepare_workbook",
     "response_json",
+    "resume_descriptor",
     "run_assistant",
+    "safe_details",
+    "safe_error_details",
     "safe_filename",
+    "safe_json",
+    "safe_response_json",
     "schema_columns",
     "status_label",
     "table_records",

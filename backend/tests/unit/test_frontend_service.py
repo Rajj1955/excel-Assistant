@@ -345,3 +345,108 @@ def test_status_label_covers_every_response_status(
 
 def test_status_labels_cover_every_response_status() -> None:
     assert set(service._STATUS_LABELS) == set(ResponseStatus)
+
+
+def _descriptor(token: str = "opaque-token") -> dict:
+    return {
+        "contract_version": 1,
+        "session_id": "streamlit-1",
+        "pending_id": "pc_01",
+        "token": token,
+        "original_query": "do not sum salary",
+        "kind": "confirm_interpretation",
+        "allow_free_text": False,
+        "binding_id": "upload-1",
+    }
+
+
+def test_run_assistant_forwards_resume_contract_without_private_authority(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "book.xlsx"
+    source.write_bytes(b"workbook")
+    store = object()
+    calls: list[dict] = []
+
+    def runner(query: str, workbook: Path, **kwargs: object) -> AssistantResponse:
+        calls.append({"query": query, "workbook": workbook, **kwargs})
+        return _response()
+
+    service.run_assistant(
+        "do not sum salary",
+        source,
+        session_id="streamlit-1",
+        config="cfg",
+        clarification_answer=object(),  # type: ignore[arg-type]
+        resume_store=store,  # type: ignore[arg-type]
+        binding_id="upload-1",
+        runner=runner,
+    )
+
+    assert len(calls) == 1
+    assert calls[0]["clarification_answer"] is not None
+    assert calls[0]["resume_store"] is store
+    assert calls[0]["binding_id"] == "upload-1"
+    assert not {"proof", "grant", "reservation"} & set(calls[0])
+
+
+def test_resume_descriptor_builds_only_the_exact_quick_reply_answer() -> None:
+    response = _response(
+        {
+            "context": {
+                "resume": _descriptor(),
+            },
+            "commit": {"status": "not_committed"},
+        },
+    )
+
+    descriptor = service.resume_descriptor(response)
+    assert descriptor is not None
+    answer = service.build_clarification_answer(descriptor, "confirm")
+
+    assert answer.session_id == "streamlit-1"
+    assert answer.pending_id == "pc_01"
+    assert answer.token == "opaque-token"
+    assert answer.value == "confirm"
+    assert answer.source == "quick_reply"
+    assert answer.binding_id == "upload-1"
+
+
+def test_resume_descriptor_ignores_missing_or_malformed_handles() -> None:
+    assert service.resume_descriptor(_response()) is None
+    assert service.resume_descriptor(_response({"context": {"resume": "x"}})) is None
+    malformed = _descriptor()
+    malformed["pending_id"] = "bad id"
+    assert service.resume_descriptor(_response({"context": {"resume": malformed}})) is None
+
+
+def test_redacted_response_json_removes_tokens_and_private_fields() -> None:
+    response = _response(
+        {
+            "context": {
+                "resume": _descriptor("secret-token-value"),
+            },
+            "error_details": {
+                "token": "secret-token-value",
+                "commit": {"reservation_id": "private-id", "status": "not_committed"},
+            },
+            "commit": {"status": "committed_unverified"},
+        }
+    )
+
+    text = service.safe_response_json(response)
+    assert "secret-token-value" not in text
+    assert "private-id" not in text
+    assert '"token": "[redacted]"' in text
+    assert '"reservation_id": "[redacted]"' in text
+    assert "committed_unverified" in text
+
+
+def test_commit_status_reads_and_labels_backend_status() -> None:
+    for status in ("reserved", "not_committed", "committed", "committed_unverified"):
+        response = _response({"commit": {"status": status}})
+        assert service.commit_status(response) == status
+        assert status in service.commit_status_label(status)
+
+    assert service.commit_status(_response()) is None
+    assert "unknown-status" in service.commit_status_label("unknown-status")

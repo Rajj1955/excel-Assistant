@@ -294,9 +294,12 @@ cells, `NaN` and division by zero are handled explicitly and reported.
 
 ## D-017 — Phase 4 pivots are static summaries
 
+**Status.** Accepted and implemented in Phase 4; the shipped record is
+[`PHASE4_STATIC_PIVOTS.md`](PHASE4_STATIC_PIVOTS.md).
+
 **Decision.** Phase 4 emits a static summary table plus a versioned
 `PivotRecipe` JSON. Native PivotTables, slicers, timelines and refresh are out
-of scope. `NativePivotBackend` is a protocol with no implementation.
+of scope. No native pivot backend is implemented or invoked.
 
 **Reason.** `openpyxl` cannot create native PivotTables. A static summary with
 shared aggregate semantics is correct and reviewable; a half-created pivot
@@ -910,6 +913,8 @@ future phase appear available before it is implemented and tested.
 **Consequence.** Validation gates future nodes independently of configuration,
 and existing architecture guards still forbid a placeholder pipeline. Step 7
 must consume only `ValidatedPlan` tokens through the execution admission helpers.
+This decision governed Step 6; later phases admit Phase 2 lookups/joins, Phase 3
+charts and Phase 4 static pivots only through the same validated hand-off.
 
 ---
 
@@ -1015,10 +1020,10 @@ without delivering the correct result, plus late failures and non-serializable
 error envelopes. Fixing those defects must not add a second interpretation path,
 change the frozen planner contract or begin Step 9.
 
-**Consequence.** The 755-test approved baseline is preserved and extended to 773
-tests. Step 0–7 behavior, offline defaults and ValidatedPlan-only execution stay
-intact. Historical audit caveats remain as records but are explicitly marked as
-superseded by the Step 8.1 hardening report.
+**Consequence.** At that checkpoint, the previously approved 755-test baseline
+was preserved and extended to 773 tests. Step 0–7 behavior, offline defaults and
+ValidatedPlan-only execution stay intact. Historical audit caveats remain as
+records but are explicitly marked as superseded by the Step 8.1 hardening report.
 
 ---
 
@@ -1113,12 +1118,12 @@ clarification, and semantic fallback never downgrades them. Explicit predicates
 are never rebound; an explicit ambiguous field is still rejected. The frontend
 is unchanged and still makes one `run_query()` call per submission. Written-out
 cardinals in explicit top/superlative phrases become bounded row limits while a
-bare superlative remains one row. This remediation extends the suite from 838 to
-876 passing tests and is additive to the Step 9 baseline. Three real
-Streamlit/Playwright checks are opt-in and skipped by default because they need
-a browser binary and a caller-supplied workbook; they cover upload, visible
-values/rows, downloaded contents, console/page errors, source workbook hash,
-cleared uploads and cancellation.
+bare superlative remains one row. At that checkpoint, this remediation extended
+the suite from 838 to 876 passed tests and was additive to the Step 9 baseline.
+Three real Streamlit/Playwright checks are opt-in and skipped by default because
+they need a browser binary and a caller-supplied workbook; they cover upload,
+visible values/rows, downloaded contents, console/page errors, source workbook
+hash, cleared uploads and cancellation.
 
 ---
 
@@ -1187,7 +1192,9 @@ spill or array formula is generated.
 the frozen semantic training corpus until separately retrained. Blanks, errors
 and unknown values never match; unmatched `LEFT` rows retain left projections
 and null right projections. Approximate joins, outer join variants other than
-`LEFT`, `SELECT *`, table-returning lookups, charts and pivots remain rejected.
+`LEFT`, `SELECT *` and table-returning lookups remain rejected. Charts and
+pivots were outside the Phase 2 contract; later phases admit charts at phase 3
+and static pivots at phase 4 through their own validated contracts.
 
 ---
 
@@ -1223,10 +1230,11 @@ chart phase to three static types avoided half-supported combo, secondary-axis
 and chart-sheet contracts.
 
 **Consequence.** Phase 1/2 plans, protected hashes and plan-ID derivation are
-unchanged; pivots and native PivotTables remain blocked. Charts are frozen at
-execution time and do not follow later source edits. Combo charts, advanced
-themes and chart sheets remain rejected. Phase 3A is a separate commit from the
-pushed Phase 1/2 baseline.
+unchanged; at the Phase 3 checkpoint pivots and native PivotTables remained
+blocked. Phase 4 later admitted static summary-table pivots while native
+PivotTables stayed out of scope. Charts are frozen at execution time and do not
+follow later source edits. Combo charts, advanced themes and chart sheets remain
+rejected. Phase 3A is a separate commit from the pushed Phase 1/2 baseline.
 
 **Phase 3B addendum.** `PIE`, `DOUGHNUT` and `AREA` are now supported under the
 same frozen cached-value, writer-only model: `PIE` and `DOUGHNUT` require one
@@ -1234,3 +1242,107 @@ value field; `AREA` accepts multiple value fields. `SCATTER` and bubble requests
 remain unsupported and receive a clear clarification instead of a silent
 substitution. Helper-sheet replacement requires provenance, marker and header
 agreement so a genuine user worksheet is never deleted.
+
+---
+
+## D-063 - Phase 5A reconciles documentation and typing without behavior change
+
+**Status.** Accepted; the Phase 5A changes remain uncommitted at the end of this
+checkpoint.
+
+**Context.** Phase 3B shipped the final static-chart set and Phase 4 shipped
+static pivot summaries plus a versioned `PivotRecipe`, but current-state
+documentation still contained pre-implementation capability claims. One private
+pipeline annotation also named `WorkbookSchema` without importing it, which is
+runtime-safe under postponed annotations but unresolved by `get_type_hints()`.
+
+**Decision.** Correct current-state documentation to match shipped code and
+tests, mark historical checkpoint claims explicitly historical, add
+`docs/PHASE4_STATIC_PIVOTS.md`, and import `WorkbookSchema` in `pipeline.py` so
+`_schema_query_data()` resolves under annotation introspection and static
+checks. Planner, validator, executor, write-policy, response-contract and
+protected-file behavior are unchanged.
+
+**Reason.** A verified documentation and typing baseline prevents later safety
+remediation from inheriting contradictory capability claims or an unresolved
+contract annotation.
+
+**Consequence.** `run_query()` keeps its public signature and behavior, and
+acceptance requires the existing full suite to remain green with no reduction
+in test count. Phase 5B and 5C remediation is not started by this decision.
+
+---
+
+## D-064 - Phase 5C adds a narrow clarification/resume lifecycle
+
+**Status.** Accepted for implementation; Phase 5C is implemented checkpoint by
+checkpoint and remains uncommitted until separately approved.
+
+**Context.** D-010 requires a clarification payload that can resume the exact
+request. D-058 records the historical Step 9 one-shot UI, D-063 freezes the
+Phase 5A public signature, and `CHECKPOINT_F` forbids converting an old
+clarification into a plan without rules-backed evidence. The final Phase 5C
+audit defines a narrow way to satisfy all three safety goals: resume is an
+opt-in facade argument, stored rules evidence is strictly versioned and
+fingerprinted, and every executable resume re-enters the existing planner,
+validator, workbook, source, collision and writer gates.
+
+**Decision.** Add an optional keyword-only `clarification_answer` argument to
+`run_query()` and `frontend.service.run_assistant()`. Library callers may omit
+`session_id`, in which case a fresh session id is generated; CLI callers keep
+passing the literal `"session"`. The frontend may turn quick replies into
+actions, but quick-reply control tokens are never submitted as natural-language
+queries. A pending clarification stores a complete, immutable, JSON-safe
+`ConfidenceDecision` evidence snapshot plus structured provenance; it stores no
+workbook path, workbook bytes, workbook hash, schema, plan, output path or
+execution token. Resume uses a one-time token, opaque upload binding id, session
+id, pending id, epoch and fingerprint. Only the exact P1 operation-negation
+warning and the narrowly defined P2 rules-threshold confirmation may produce a
+private confirmation grant. All semantic-origin, conflict, missing-parameter,
+phase-gated, unsupported, blocked or ambiguous decisions remain non-executable.
+`ValidatedPlan` remains the sole execution authority.
+
+Session commit reservation, actual filesystem output commitment and final
+response/session publication are separate linearization points. Reservation
+prevents supersession; it is not output authority. Writer writes use a narrow
+`CommitAuthorizer` checkpoint protocol without exposing the store or holding a
+store lock across filesystem I/O. Race semantics are: a fresh request before
+reservation wins; a fresh request after reservation is rejected with
+`commit_in_progress`; an irreversible in-flight replacement is not revoked; and
+publication failure after replacement reports accurate committed output state
+without retrying an uncertain write. Process-local in-memory coordination is
+the supported deployment model; restart persistence and multi-process
+coordination remain out of scope.
+
+Additive `data.context.resume` and `data.commit` metadata may be emitted. No new
+top-level response field, response status or error code is introduced. Tokens
+are redacted from UI diagnostics, logs, query text and exception details.
+
+**Supersession.** This decision supersedes only:
+
+1. D-058's statement that quick replies are informational and that the one-shot
+   facade has no resume argument.
+2. D-063's statement that `run_query()` keeps its public signature unchanged.
+3. `CHECKPOINT_F.md:294-296`'s stored-evidence confirmation restriction, only
+   for the exact P1/P2 cases authorized by this decision and only under a
+   private, fingerprint-bound grant.
+
+All other clauses of D-010, D-047, D-052, D-058, D-063 and `CHECKPOINT_F`
+remain in force. In particular, rules-first interpretation, semantic advice as
+advisory-only, `ValidatedPlan` as the only execution authority, all validation,
+archive, stale-workbook, collision and write-policy safeguards, offline
+operation and the no-reduction test-count rule are retained.
+
+**Reason.** The historical one-shot facade prevented stale quick-reply tokens
+from becoming bogus queries, but it also prevented D-010's pending state from
+being used. The Phase 5C audit closed the safety gaps with structured
+provenance, strict snapshots, one-time tokens, bounded session state and
+explicit commit linearization, allowing resume without creating a second
+interpretation path or a second execution authority.
+
+**Consequence.** Existing fresh-call behavior is unchanged. Resume is opt-in,
+rules-first, narrow and fail-closed. Initial CLARIFY still performs no workbook
+access. Every executable resume re-enters current configuration, schema, plan,
+validation, source, archive, stale-workbook, collision and writer checks.
+Historical statements in earlier records remain historical and are not
+silently rewritten.

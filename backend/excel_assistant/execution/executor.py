@@ -212,6 +212,7 @@ def execute_validated_plan_detailed(
     registry: FunctionRegistry | None = None,
     reference_values: Mapping[str, object] | None = None,
     expected_value: IndependentValue | float | int | None = None,
+    commit_authorizer: object | None = None,
 ) -> ExecutionBundle:
     """Execute a validated plan and return the result with its reports.
 
@@ -363,6 +364,7 @@ def execute_validated_plan_detailed(
             output_path=output_path,
             expected_workbook_hash=source.sha256,
             expected_workbook_id=source.workbook_id,
+            commit_authorizer=commit_authorizer,
         )
         warnings = _merge(warnings, written.warnings)
         chart_artifact = (
@@ -389,6 +391,7 @@ def execute_validated_plan_detailed(
             write_policy=chosen,
             audit=audit,
             warnings=warnings,
+            commit_outcome="committed",
         )
         return ExecutionBundle(
             result=result,
@@ -402,12 +405,24 @@ def execute_validated_plan_detailed(
         notes = exc.details.get("notes")
         if isinstance(notes, (list, tuple)):
             errors.extend(str(note) for note in notes)
+        details = exc.details if isinstance(exc.details, dict) else {}
+        raw_outcome = details.get("commit_outcome")
+        commit_outcome = (
+            raw_outcome
+            if isinstance(raw_outcome, str)
+            and raw_outcome in {"committed", "committed_unverified", "not_committed"}
+            else "committed_unverified"
+            if details.get("commit_reason")
+            in {"post_replacement_failure", "replacement_outcome_indeterminate"}
+            else "not_committed"
+        )
         failed = ExecutionResult(
             status=ExecutionStatus.FAILED,
             message=exc.message,
             write_policy=chosen,
             warnings=warnings,
             errors=tuple(errors),
+            commit_outcome=commit_outcome,
         )
         return ExecutionBundle(
             result=failed,
@@ -427,6 +442,7 @@ def execute_validated_plan(
     registry: FunctionRegistry | None = None,
     reference_values: Mapping[str, object] | None = None,
     expected_value: IndependentValue | float | int | None = None,
+    commit_authorizer: object | None = None,
 ) -> ExecutionResult:
     """Execute a validated plan and return the immutable result contract."""
 
@@ -441,6 +457,7 @@ def execute_validated_plan(
         registry=registry,
         reference_values=reference_values,
         expected_value=expected_value,
+        commit_authorizer=commit_authorizer,
     ).result
 
 
@@ -452,6 +469,7 @@ def execute_planned_outcome(
     *,
     policy: WritePolicy | None = None,
     registry: FunctionRegistry | None = None,
+    commit_authorizer: object | None = None,
 ) -> ExecutionResult:
     """Execute only a ``PLANNED`` outcome through the validated token."""
 
@@ -464,6 +482,7 @@ def execute_planned_outcome(
         config,
         policy=policy,
         registry=registry,
+        commit_authorizer=commit_authorizer,
     )
 
 
@@ -475,12 +494,13 @@ def execute_validated_plan_from_path(
     *,
     policy: WritePolicy | None = None,
     registry: FunctionRegistry | None = None,
+    commit_authorizer: object | None = None,
 ) -> ExecutionResult:
     """Open a workbook safely, execute a validated plan and close both views."""
 
     require_validated_plan(plan)
     validated = require_validation_issued_plan(plan)
-    with open_workbook_source(path) as source:
+    with open_workbook_source(path, config=config) as source:
         return execute_validated_plan(
             validated,
             source,
@@ -488,6 +508,7 @@ def execute_validated_plan_from_path(
             config,
             policy=policy,
             registry=registry,
+            commit_authorizer=commit_authorizer,
         )
 
 

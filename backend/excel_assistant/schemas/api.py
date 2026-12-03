@@ -20,6 +20,58 @@ class ResponseStatus(StrEnum):
     ERROR = "error"
 
 
+_SENSITIVE_KEY_PARTS = (
+    "token",
+    "proof",
+    "grant",
+    "reservation",
+    "private",
+    "secret",
+)
+
+
+def _redact_authority_material(value: Any, seen: frozenset[int] = frozenset()) -> Any:
+    """Return a JSON-safe copy with client-invisible authority material removed."""
+
+    if value is None or isinstance(value, (str, int, bool)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else str(value)
+    identity = id(value)
+    if identity in seen:
+        return "<recursive>"
+    nested = seen | {identity}
+    if isinstance(value, Mapping):
+        redacted: dict[str, Any] = {}
+        for key, item in value.items():
+            text_key = str(key)
+            if any(part in text_key.casefold() for part in _SENSITIVE_KEY_PARTS):
+                redacted[text_key] = "[redacted]"
+            else:
+                redacted[text_key] = _redact_authority_material(item, nested)
+        return redacted
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [_redact_authority_material(item, nested) for item in value]
+    if isinstance(value, BaseModel):
+        return _redact_authority_material(value.model_dump(mode="json"), nested)
+    if isinstance(value, Enum):
+        return _redact_authority_material(value.value, nested)
+    return str(value)
+
+
+def redacted_payload(value: Any) -> Any:
+    """Return a JSON-safe copy of arbitrary payload data with secrets redacted."""
+
+    return _redact_authority_material(value)
+
+
+def redacted_response_payload(response: "AssistantResponse") -> dict[str, Any]:
+    """Serialize an envelope for UI/CLI diagnostics without bearer material."""
+
+    payload = _redact_authority_material(response.model_dump(mode="json"))
+    return payload if isinstance(payload, dict) else {}
+
+
 def _jsonable(value: Any, seen: frozenset[int] = frozenset()) -> Any:
     """Convert arbitrary Pydantic error context into JSON-safe primitives."""
 

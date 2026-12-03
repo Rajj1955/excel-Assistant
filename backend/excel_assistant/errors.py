@@ -71,6 +71,12 @@ class CorruptWorkbookError(WorkbookError):
     code = "corrupt_workbook"
 
 
+class WorkbookLimitExceededError(WorkbookError):
+    """A workbook archive exceeds a configured structural safety bound."""
+
+    code = "workbook_limit_exceeded"
+
+
 class PasswordProtectedWorkbookError(WorkbookError):
     code = "password_protected_workbook"
 
@@ -170,6 +176,12 @@ class FormulaValidationError(FormulaError):
 
 class ExecutionError(ExcelAssistantError):
     code = "execution_error"
+
+
+class OutputCollisionError(ExecutionError):
+    """An output workbook already exists or changed during a write."""
+
+    code = "output_collision"
 
 
 class DialogueError(ExcelAssistantError):
