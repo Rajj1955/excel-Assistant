@@ -55,6 +55,68 @@ _QUERY_PLACEHOLDER = (
     "sort employees by salary descending"
 )
 
+_STUDIO_CSS = """
+<style>
+  .studio-eyebrow {
+    font-size: 0.72rem;
+    font-weight: 600;
+    letter-spacing: 0.18em;
+    text-transform: uppercase;
+    opacity: 0.72;
+    margin-bottom: 0.1rem;
+  }
+  .studio-subtitle {
+    max-width: 72ch;
+    line-height: 1.6;
+    opacity: 0.82;
+    margin: 0.3rem 0 0.05rem;
+  }
+  .studio-section {
+    font-size: 0.72rem;
+    font-weight: 600;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    opacity: 0.72;
+    margin: 0.05rem 0 0.6rem;
+  }
+  .studio-pills {
+    margin-top: 0.65rem;
+  }
+  .studio-pill {
+    display: inline-block;
+    padding: 0.16rem 0.55rem;
+    margin: 0.12rem 0.35rem 0 0;
+    border-radius: 999px;
+    border: 1px solid rgba(110, 168, 254, 0.32);
+    background: rgba(110, 168, 254, 0.10);
+    font-size: 0.72rem;
+    letter-spacing: 0.03em;
+    white-space: nowrap;
+  }
+  .studio-hint {
+    font-size: 0.82rem;
+    line-height: 1.5;
+    opacity: 0.78;
+    margin-top: 0.35rem;
+  }
+</style>
+"""
+
+
+def _inject_studio_styles() -> None:
+    """Inject the small, self-scoped visual foundation for the studio shell."""
+
+    st.markdown(_STUDIO_CSS, unsafe_allow_html=True)
+
+
+def _section_label(text: str) -> None:
+    """Render a consistent, quiet section label above a surface."""
+
+    st.markdown(
+        f'<div class="studio-section">{text}</div>',
+        unsafe_allow_html=True,
+    )
+
 
 def _rotate_resume_state() -> None:
     """Start a new pending lifecycle; old bearer handles cannot be reused."""
@@ -191,7 +253,7 @@ def _render_success(response: AssistantResponse) -> None:
     execution = execution_data(response)
     value = value_display(response)
     if value is not None:
-        st.metric("Independent result", value)
+        st.metric("Independent result", value, border=True)
         value_payload = execution.get("value") if execution else None
         if isinstance(value_payload, dict) and value_payload.get("engine"):
             st.caption(
@@ -201,28 +263,31 @@ def _render_success(response: AssistantResponse) -> None:
 
     formula = formula_display(response)
     if formula:
-        st.markdown("**Generated formula**")
-        st.code(formula, language="text")
-        if execution is not None and execution.get("formula_written") is not None:
-            written = bool(execution["formula_written"])
-            st.caption(
-                "Formula written to the output workbook."
-                if written
-                else "Formula not written to the output workbook."
-            )
+        with st.container(border=True):
+            st.markdown("**Generated formula**")
+            st.code(formula, language="text")
+            if execution is not None and execution.get("formula_written") is not None:
+                written = bool(execution["formula_written"])
+                st.caption(
+                    "Formula written to the output workbook."
+                    if written
+                    else "Formula not written to the output workbook."
+                )
 
     records = table_records(response)
     if records:
-        st.markdown("**Table result**")
-        st.dataframe(records, hide_index=True)
-        st.caption(f"{len(records)} row(s)")
+        with st.container(border=True):
+            st.markdown("**Table result**")
+            st.dataframe(records, hide_index=True)
+            st.caption(f"{len(records)} row(s)")
     elif execution is not None and execution.get("table"):
         st.info("The table result is empty: no rows matched the query.")
 
     columns = schema_columns(response)
     if columns:
-        st.markdown("**Workbook columns**")
-        st.dataframe(columns, hide_index=True)
+        with st.container(border=True):
+            st.markdown("**Workbook columns**")
+            st.dataframe(columns, hide_index=True)
 
     attachment = output_attachment(response)
     if attachment is not None:
@@ -285,6 +350,7 @@ def _render_commit_status(response: AssistantResponse) -> None:
 
 def _render_response(response: AssistantResponse) -> None:
     st.divider()
+    _section_label("Results")
     last_query = st.session_state.get("last_query", "")
     if last_query:
         st.caption(f"Query: {last_query}")
@@ -407,114 +473,154 @@ def main() -> None:
         page_title="Excel Assistant",
         page_icon="📊",
         layout="wide",
+        initial_sidebar_state="expanded",
     )
+    _inject_studio_styles()
     _ensure_state()
     config = load_config()
 
-    st.title("Excel Assistant")
-    st.caption(
-        "Offline natural-language analysis and safe workbook writing. "
-        "Values come from the backend's independent computation, not from Excel."
-    )
+    with st.container(border=True):
+        st.markdown(
+            '<div class="studio-eyebrow">Insights Studio</div>',
+            unsafe_allow_html=True,
+        )
+        st.title("Excel Assistant")
+        st.markdown(
+            '<p class="studio-subtitle">Offline natural-language analysis and '
+            "safe workbook writing. Values come from the backend's independent "
+            "computation, not from Excel.</p>",
+            unsafe_allow_html=True,
+        )
+        st.markdown(
+            '<div class="studio-pills">'
+            '<span class="studio-pill">Offline-first</span>'
+            '<span class="studio-pill">Rules-first</span>'
+            '<span class="studio-pill">ValidatedPlan authority</span>'
+            '<span class="studio-pill">Local temp workspace</span>'
+            "</div>",
+            unsafe_allow_html=True,
+        )
 
     options = write_policy_options()
     option_labels = [option.label for option in options]
     option_values = [option.value for option in options]
 
     with st.sidebar:
-        st.header("Workbook")
-        uploaded = st.file_uploader(
-            "Upload an .xlsx or .xlsm workbook",
-            type=["xlsx", "xlsm"],
-            key="workbook_upload",
-            on_change=_clear_result,
-            help=(
-                "The file is processed in a temporary workspace. Your local "
-                "file is never modified."
-            ),
+        st.markdown(
+            '<div class="studio-eyebrow">Workspace</div>',
+            unsafe_allow_html=True,
         )
-
-        policy_label = st.selectbox(
-            "Write policy",
-            option_labels,
-            index=0,
-            key="write_policy",
-            help=(
-                "Both policies write only inside the temporary workspace. "
-                "The generated workbook is offered as a download."
-            ),
-        )
-        policy = option_values[option_labels.index(policy_label)]
-
-        with st.expander("Advanced workbook options"):
-            header_start = st.number_input(
-                "Header starts at row",
-                min_value=1,
-                max_value=1_048_576,
-                value=1,
-                step=1,
-                key="header_start",
+        with st.container(border=True):
+            st.subheader("Workbook")
+            uploaded = st.file_uploader(
+                "Upload an .xlsx or .xlsm workbook",
+                type=["xlsx", "xlsm"],
+                key="workbook_upload",
+                on_change=_clear_result,
+                help=(
+                    "The file is processed in a temporary workspace. Your local "
+                    "file is never modified."
+                ),
             )
-            header_rows = st.number_input(
-                "Header row count",
-                min_value=1,
-                max_value=20,
-                value=1,
-                step=1,
-                key="header_rows",
+
+        with st.container(border=True):
+            st.subheader("Write policy")
+            policy_label = st.selectbox(
+                "Write policy",
+                option_labels,
+                index=0,
+                key="write_policy",
+                help=(
+                    "Both policies write only inside the temporary workspace. "
+                    "The generated workbook is offered as a download."
+                ),
             )
-            if header_rows == 1:
-                header_mode = HeaderMode.SINGLE
-                st.caption("Single header row.")
-            else:
-                mode_label = st.selectbox(
-                    "Multi-row header mode",
-                    (
-                        "Flatten parent and child headers",
-                        "Keep hierarchical header paths",
-                    ),
-                    key="header_mode",
+            policy = option_values[option_labels.index(policy_label)]
+
+            with st.expander("Advanced workbook options"):
+                header_start = st.number_input(
+                    "Header starts at row",
+                    min_value=1,
+                    max_value=1_048_576,
+                    value=1,
+                    step=1,
+                    key="header_start",
                 )
-                header_mode = (
-                    HeaderMode.MULTI_ROW_FLAT
-                    if mode_label.startswith("Flatten")
-                    else HeaderMode.MULTI_ROW_HIERARCHICAL
+                header_rows = st.number_input(
+                    "Header row count",
+                    min_value=1,
+                    max_value=20,
+                    value=1,
+                    step=1,
+                    key="header_rows",
                 )
-            fill_forward = st.checkbox(
-                "Fill merged header cells forward",
-                value=True,
-                key="fill_forward",
+                if header_rows == 1:
+                    header_mode = HeaderMode.SINGLE
+                    st.caption("Single header row.")
+                else:
+                    mode_label = st.selectbox(
+                        "Multi-row header mode",
+                        (
+                            "Flatten parent and child headers",
+                            "Keep hierarchical header paths",
+                        ),
+                        key="header_mode",
+                    )
+                    header_mode = (
+                        HeaderMode.MULTI_ROW_FLAT
+                        if mode_label.startswith("Flatten")
+                        else HeaderMode.MULTI_ROW_HIERARCHICAL
+                    )
+                fill_forward = st.checkbox(
+                    "Fill merged header cells forward",
+                    value=True,
+                    key="fill_forward",
+                )
+
+        with st.container(border=True):
+            st.caption(f"Session: `{st.session_state['session_id']}`")
+            st.caption(
+                "The assistant pipeline runs offline; this app adds no outbound "
+                "network calls."
+            )
+            st.button(
+                "Clear result",
+                key="clear_result",
+                on_click=_clear_result,
+                width="stretch",
             )
 
-        st.divider()
-        st.caption(f"Session: `{st.session_state['session_id']}`")
-        st.caption(
-            "The assistant pipeline runs offline; this app adds no outbound "
-            "network calls."
+    with st.container(border=True):
+        _section_label("Query workspace")
+        query_col, action_col = st.columns(
+            [3, 1],
+            gap="large",
+            vertical_alignment="bottom",
         )
-        st.button(
-            "Clear result",
-            key="clear_result",
-            on_click=_clear_result,
-        )
-
-    query = st.text_area(
-        "Ask a question about the workbook",
-        key="query_text",
-        height=110,
-        max_chars=config.query.max_chars,
-        placeholder=_QUERY_PLACEHOLDER,
-        help=(
-            "The backend interprets the query exactly once. The UI never "
-            "plans, validates or executes it directly."
-        ),
-    )
-    run_clicked = st.button(
-        "Run query",
-        type="primary",
-        key="run_query",
-        on_click=_claim_new_query,
-    )
+        with query_col:
+            query = st.text_area(
+                "Ask a question about the workbook",
+                key="query_text",
+                height=110,
+                max_chars=config.query.max_chars,
+                placeholder=_QUERY_PLACEHOLDER,
+                help=(
+                    "The backend interprets the query exactly once. The UI never "
+                    "plans, validates or executes it directly."
+                ),
+            )
+        with action_col:
+            run_clicked = st.button(
+                "Run query",
+                type="primary",
+                key="run_query",
+                on_click=_claim_new_query,
+                width="stretch",
+            )
+            st.markdown(
+                '<div class="studio-hint">One validated backend call per run.</div>',
+                unsafe_allow_html=True,
+            )
 
     if run_clicked:
         if uploaded is None:
@@ -586,10 +692,12 @@ def main() -> None:
     if isinstance(response, AssistantResponse):
         _render_response(response)
     else:
-        st.info(
-            "Upload a workbook, enter a query, and run it. The backend "
-            "returns a value, a table, schema metadata, or a typed rejection."
-        )
+        with st.container(border=True):
+            _section_label("Getting started")
+            st.info(
+                "Upload a workbook, enter a query, and run it. The backend "
+                "returns a value, a table, schema metadata, or a typed rejection."
+            )
 
 
 if __name__ == "__main__":
