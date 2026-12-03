@@ -1,0 +1,53 @@
+# Premium Insights Studio theme for the Excel Assistant frontend.
+# Only supported Streamlit theme tokens are used here: no custom CSS files,
+# no JavaScript, and no undocumented selectors. Light and dark variants are
+# both defined so the existing theme toggle keeps working.
+
+[theme]
+base = "dark"
+primaryColor = "#6EA8FE"
+font = "'Segoe UI Variable', 'Segoe UI', system-ui, -apple-system, BlinkMacSystemFont, sans-serif"
+headingFont = "'Segoe UI Variable Display', 'Segoe UI', system-ui, -apple-system, BlinkMacSystemFont, sans-serif"
+codeFont = "'Cascadia Code', 'JetBrains Mono', Consolas, monospace"
+baseFontSize = 16
+baseFontWeight = 400
+metricValueFontSize = "2.5rem"
+metricValueFontWeight = 700
+headingFontSizes = ["2.35rem", "1.75rem", "1.4rem", "1.2rem", "1.05rem", "0.95rem"]
+headingFontWeights = [700, 650, 600, 600, 600, 600]
+codeFontSize = "0.875rem"
+codeFontWeight = 400
+baseRadius = "0.85rem"
+buttonRadius = "0.65rem"
+borderColor = "#2A3A55"
+showWidgetBorder = true
+showSidebarBorder = true
+linkUnderline = false
+paddingTop = "1.5rem"
+paddingBottom = "3rem"
+
+[theme.dark]
+primaryColor = "#6EA8FE"
+backgroundColor = "#0A1322"
+secondaryBackgroundColor = "#111C2E"
+textColor = "#E8EEF8"
+borderColor = "#26374F"
+dataframeBorderColor = "#2B3D59"
+dataframeHeaderBackgroundColor = "#152238"
+dataframeHeaderTextColor = "#DCE7F5"
+codeBackgroundColor = "#0F1A2B"
+codeTextColor = "#DCE7F5"
+linkColor = "#8AB4F8"
+
+[theme.light]
+primaryColor = "#1F5FBF"
+backgroundColor = "#F5F7FB"
+secondaryBackgroundColor = "#FFFFFF"
+textColor = "#101828"
+borderColor = "#D5DEEA"
+dataframeBorderColor = "#D5DEEA"
+dataframeHeaderBackgroundColor = "#EDF2F9"
+dataframeHeaderTextColor = "#101828"
+codeBackgroundColor = "#F1F5FA"
+codeTextColor = "#1B2A41"
+linkColor = "#1F5FBF"
