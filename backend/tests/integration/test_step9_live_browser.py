@@ -106,7 +106,7 @@ def streamlit_page():
     ]
     process = subprocess.Popen(
         command,
-        cwd=REPO_ROOT,
+        cwd=REPO_ROOT / "backend",
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -196,7 +196,7 @@ def _table_names(download, target: Path, count: int) -> list[object]:
     workbook = load_workbook(_saved_download(download, target), data_only=True)
     try:
         worksheet = workbook["Assistant Table"]
-        return [worksheet.cell(row=row, column=2).value for row in range(2, count + 2)]
+        return [worksheet.cell(row=row, column=1).value for row in range(2, count + 2)]
     finally:
         workbook.close()
 
